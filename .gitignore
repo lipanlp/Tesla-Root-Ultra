@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+backups/
+car/dist/
+rootssh_runtime/
+.DS_Store
+*.tmp
+exports/
+dist/
+build/
+*.spec.bak
