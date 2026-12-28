@@ -29,9 +29,12 @@ import usb_core as core
 from patches import lib_groups, mcu_sentry, sr_enhance
 from patches import transport as patch_transport
 
-ROOT = Path(__file__).resolve().parent
+import runtime_paths as rpaths
+
+ROOT = rpaths.BUNDLE_ROOT                       # 只读资源根（ui / car / rootssh）
 UI_INDEX = ROOT / "ui" / "index.html"
-KIT_DIR = ROOT / "car"
+KIT_DIR = rpaths.writable_kit_dir(ROOT / "car")  # 源码=仓库 car/；冻结包=用户数据目录下可写的 car/（离线包写 dist/）
+EXPORTS_DIR = rpaths.data_root() / "exports"    # 可写：离线镜像导出目录
 OPS_LOCK = threading.Lock()
 VERBOSE = False
 BACKUP_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -50,7 +53,7 @@ def build_state() -> dict:
         "ok": True,
         "app": {
             "name": "Tesla Root Suite",
-            "version": "1.1.0",
+            "version": "1.1.1",
             "repo": "",
         },
         "platform": platform.system().lower(),
@@ -736,7 +739,7 @@ def api_image_build(body: dict):
     if not BUNDLE_LOCK.acquire(blocking=False):
         return 409, {"ok": False, "error": "已有打包或镜像任务正在进行，请稍候"}
     try:
-        out_dir = ROOT / "exports"
+        out_dir = EXPORTS_DIR
         out_dir.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(out_dir, 0o700)
@@ -1023,7 +1026,7 @@ ROUTES = {
 # HTTP
 # --------------------------------------------------------------------------- #
 class Handler(BaseHTTPRequestHandler):
-    server_version = "TeslaUSBRoot/1.0"
+    server_version = "TeslaRootSuite/1.1"
 
     def log_message(self, fmt, *args):  # noqa: A003
         if VERBOSE:

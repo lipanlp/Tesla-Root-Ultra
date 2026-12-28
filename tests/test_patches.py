@@ -18,6 +18,7 @@ import json
 import os
 import re
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -69,6 +70,31 @@ class MockTransport:
 
     def copy_from(self, remote_path, local_path, timeout=300):
         return {"ok": False, "msg": "mock"}
+
+
+class RuntimeIsolatedTestCase(unittest.TestCase):
+    """把 ROOTSSH_RUNTIME / TESLA_ROOT_DATA 指到临时目录，保证测试不在仓库根目录生成 rootssh_runtime/。
+
+    用 setUpClass（而不是 setUp）：子类常有自己的 setUp，类级隔离不会被覆盖。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._rt_tmp = tempfile.TemporaryDirectory()
+        cls._rt_backup = {k: os.environ.get(k) for k in ("ROOTSSH_RUNTIME", "TESLA_ROOT_DATA")}
+        os.environ["ROOTSSH_RUNTIME"] = cls._rt_tmp.name
+        os.environ["TESLA_ROOT_DATA"] = cls._rt_tmp.name
+
+    @classmethod
+    def tearDownClass(cls):
+        for k, v in cls._rt_backup.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        cls._rt_tmp.cleanup()
+        super().tearDownClass()
 
 
 # --------------------------------------------------------------------------- #
@@ -305,6 +331,45 @@ class SentryTests(unittest.TestCase):
         self.assertGreaterEqual(len(res["steps"]), 0)
 
 
+    def test_locate_delegates_to_in_package_locator(self):
+        """回归：locate() 过去引用已删除的 qtcarserver.py 与未定义的 ROOT → NameError。"""
+        with mock.patch.object(qtcar_locator, "locate", return_value={"ok": True, "patches": []}) as fn:
+            res = mcu_sentry.locate("/tmp/QtCarServer")
+        self.assertEqual(res, {"ok": True, "patches": []})
+        fn.assert_called_once_with("/tmp/QtCarServer")
+
+    def test_emit_prints_single_line_json(self):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            mcu_sentry.emit({"ok": True, "msg": "中文提示"})
+        self.assertEqual(json.loads(buf.getvalue()), {"ok": True, "msg": "中文提示"})
+        self.assertEqual(len(buf.getvalue().strip().splitlines()), 1)
+
+    def test_cli_entrypoint_emits_json_without_undefined_names(self):
+        """回归：`python3 -m patches.mcu_sentry --locate/--preflight` 不再因 emit / ROOT 未定义抛 NameError。"""
+        with tempfile.TemporaryDirectory() as td:
+            fake = Path(td) / "QtCarServer"
+            fake.write_bytes(b"\x00" * (0xC1852C + 16))
+            env = os.environ.copy()
+            env["ROOTSSH_RUNTIME"] = str(Path(td) / "rt")
+            proc = subprocess.run([sys.executable, "-m", "patches.mcu_sentry", "--locate", "--bin", str(fake)],
+                                  cwd=str(ROOT), capture_output=True, text=True, timeout=120, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+            data = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assertIn("ok", data)
+            self.assertIn("patches", data if data.get("ok") else {"patches": []})
+            proc2 = subprocess.run([sys.executable, "-m", "patches.mcu_sentry", "--preflight"],
+                                   cwd=str(ROOT), capture_output=True, text=True, timeout=120, env=env)
+            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+            self.assertNotIn("Traceback", proc2.stderr)
+            data2 = json.loads(proc2.stdout.strip().splitlines()[-1])
+            self.assertFalse(data2["ok"])
+            self.assertIn("steps", data2)
+
+
 # --------------------------------------------------------------------------- #
 # B 区：lib_groups
 # --------------------------------------------------------------------------- #
@@ -459,6 +524,7 @@ class LibGroupsLogicTests(unittest.TestCase):
     def _pf_mock(self, wrong=False):
         def responder(cmd, timeout):
             if "__PF__" in cmd:
+                # 与 _preflight_probe_lines 的输出协议一致：FS <var> <tsz> <osz> <path>
                 lines = ["__PF__", "FS CG 100 100 /usr/tesla/UI/lib/libQtCarGUI.so.1.0.0"]
                 for i, p in enumerate(lib_groups.BY_ID["vent"]["patches"]):
                     v = p["old"]
@@ -474,6 +540,55 @@ class LibGroupsLogicTests(unittest.TestCase):
         res = lib_groups.preflight(["vent"], transport=self._pf_mock())
         self.assertTrue(res["ok"], res)
         self.assertTrue(res["groups"]["vent"]["ok"])
+
+    def test_preflight_probe_command_uses_real_fs_protocol_in_shell(self):
+        """回归：探针命令曾在 FS 行把大小当 key、并用裸换行 —— 真实车机上 6 组全部被误报「文件缺失」。
+
+        这里把生成的 shell 片段原样交给本机 sh 执行（车机路径替换成临时文件；BSD stat 缺 -c 时套一个最小 shim），
+        再把输出喂回 preflight，必须通过。
+        """
+        old_node = lib_groups.FILES["CG"]["copy"]
+        orig_node = lib_groups.FILES["CG"]["path"]
+        vars_, lines = lib_groups._preflight_probe_lines(["vent"])
+        self.assertEqual(vars_, ["CG"])
+        cmd = "; ".join(lines)
+        self.assertIn("printf 'FS CG %s %s %s\\n'", cmd)
+        self.assertNotIn("'\n'", cmd, "printf 格式里不能嵌裸换行")
+        faces = lib_groups.BY_ID["vent"]["patches"]
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            orig = tmp / "libQtCarGUI.so.1.0.0"
+            orig.write_bytes(b"orig")
+            copy = tmp / "libGUI.patch"
+            size = max(p["off"] + len(p["old"]) // 2 for p in faces) + 16
+            with open(copy, "wb") as fh:
+                fh.truncate(size)
+                for p in faces:
+                    raw = bytes.fromhex(p["old"])
+                    fh.seek(p["off"])
+                    fh.write(raw)
+            local_cmd = cmd.replace(old_node, str(copy)).replace(orig_node, str(orig))
+            env = os.environ.copy()
+            if subprocess.run(["stat", "-c", "%s", "/etc/hosts"], capture_output=True).returncode != 0:
+                bindir = tmp / "bin"
+                bindir.mkdir()
+                shim = bindir / "stat"
+                shim.write_text('#!/bin/sh\n[ "$1" = "-c" ] && shift\nfmt="$1"; shift\nexec /usr/bin/stat -f "%z" "$1"\n',
+                                encoding="utf-8")
+                shim.chmod(0o755)
+                env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+            proc = subprocess.run(["sh", "-c", local_cmd], capture_output=True, text=True, timeout=60, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            body = proc.stdout.split("__PF__", 1)[1].split("__E__", 1)[0]
+            fs, pb = lib_groups._parse_preflight_body(body)
+            self.assertEqual(fs["CG"][0], str(size))
+            self.assertEqual(fs["CG"][1], "4")
+            self.assertEqual(fs["CG"][2], str(copy))
+            for i, p in enumerate(faces):
+                self.assertEqual(pb.get("vent_%d" % i), p["old"].lower())
+            m = MockTransport(lambda c, t: (True, proc.stdout, "") if "__PF__" in c else None)
+            res = lib_groups.preflight(["vent"], transport=m)
+            self.assertTrue(res["ok"], res)
 
     def test_preflight_blocks_and_reports_mismatch(self):
         res = lib_groups.preflight(["vent"], transport=self._pf_mock(wrong=True))
@@ -714,7 +829,7 @@ class SrDataTests(unittest.TestCase):
 # --------------------------------------------------------------------------- #
 # 定位器：qtcar_locator
 # --------------------------------------------------------------------------- #
-class LocatorTests(unittest.TestCase):
+class LocatorTests(RuntimeIsolatedTestCase):
     def test_builtin_table_well_formed(self):
         k = qtcar_locator.KNOWN["2026.26.200.11"]
         self.assertEqual(k["source"], "builtin")
@@ -767,7 +882,7 @@ class LocatorTests(unittest.TestCase):
 # --------------------------------------------------------------------------- #
 # app.py：API 层门禁 / 锁 / 白名单
 # --------------------------------------------------------------------------- #
-class PatchApiTests(unittest.TestCase):
+class PatchApiTests(RuntimeIsolatedTestCase):
     def setUp(self):
         self.target = tr.resolve_target({"mode": "tunnel"})
 
@@ -909,10 +1024,77 @@ class PatchApiTests(unittest.TestCase):
         self.assertIn("不存在", res["error"])
 
 
+class RuntimePathsTests(unittest.TestCase):
+    """只读资源根（BUNDLE_ROOT）与可写数据根（data_root）的拆分：源码运行与冻结包都要正确。"""
+
+    def test_source_mode_keeps_repo_layout(self):
+        import runtime_paths as rp
+        self.assertFalse(rp.FROZEN)
+        self.assertEqual(rp.BUNDLE_ROOT, rp._SRC_ROOT)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(rp.DATA_ENV, None)
+            self.assertEqual(rp.data_root(), rp._SRC_ROOT)
+        with mock.patch.dict(os.environ, {rp.DATA_ENV: "/tmp/trs-data-override"}):
+            self.assertEqual(rp.data_root(), Path("/tmp/trs-data-override"))
+
+    def test_frozen_mode_uses_per_platform_user_data_dir(self):
+        import runtime_paths as rp
+        with mock.patch.object(rp, "FROZEN", True), mock.patch.object(rp.platform, "system") as sysname, \
+             mock.patch.dict(os.environ, {"HOME": "/home/tester", "APPDATA": "/appdata", "XDG_DATA_HOME": "/xdg"}, clear=False) as env:
+            env.pop(rp.DATA_ENV, None)
+            sysname.return_value = "Darwin"
+            self.assertEqual(rp.data_root(), Path("/home/tester/Library/Application Support/TeslaRootSuite"))
+            sysname.return_value = "Windows"
+            self.assertEqual(rp.data_root(), Path("/appdata/TeslaRootSuite"))
+            sysname.return_value = "Linux"
+            self.assertEqual(rp.data_root(), Path("/xdg/tesla-root-suite"))
+            # 显式覆盖优先于平台目录
+            env[rp.DATA_ENV] = "/custom/data"
+            self.assertEqual(rp.data_root(), Path("/custom/data"))
+        with mock.patch.object(rp, "FROZEN", True), mock.patch.object(rp.platform, "system", return_value="Linux"), \
+             mock.patch.dict(os.environ, {"TESLA_ROOT_DATA": "/data/trs"}):
+            self.assertNotEqual(rp.data_root(), rp.BUNDLE_ROOT)
+
+    def test_frozen_kit_dir_is_writable_copy(self):
+        import runtime_paths as rp
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "car_src"
+            src.mkdir()
+            (src / "install.sh").write_text("echo hi\n", encoding="utf-8")
+            data = Path(td) / "data"
+            with mock.patch.object(rp, "FROZEN", True), mock.patch.dict(os.environ, {rp.DATA_ENV: str(data)}):
+                out = rp.writable_kit_dir(src)
+            self.assertEqual(out, data / "car")
+            self.assertTrue((out / "install.sh").is_file())
+            self.assertEqual((out / "install.sh").read_text(encoding="utf-8"), "echo hi\n")
+            with mock.patch.object(rp, "FROZEN", False):
+                self.assertEqual(rp.writable_kit_dir(src), src)
+
+    def test_runtime_dir_validates_name_and_honours_env(self):
+        import runtime_paths as rp
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {rp.DATA_ENV: td}):
+            path = rp.runtime_dir("rootssh_runtime")
+            self.assertEqual(path, Path(td) / "rootssh_runtime")
+            self.assertTrue(path.is_dir())
+            for bad in ("", "a/b", "..", "a\\b"):
+                with self.assertRaises(ValueError):
+                    rp.runtime_dir(bad)
+
+    def test_runtime_paths_wired_into_modules(self):
+        """app / usb_core / rootssh_kit 的数据目录都应来自 data_root()，资源目录来自 BUNDLE_ROOT。"""
+        import runtime_paths as rp
+        self.assertEqual(webapp.ROOT, rp.BUNDLE_ROOT)
+        self.assertEqual(webapp.UI_INDEX, rp.BUNDLE_ROOT / "ui" / "index.html")
+        self.assertEqual(core.ROOT, rp.BUNDLE_ROOT)
+        self.assertEqual(core.BACKUP_ROOT, rp.data_root() / "backups")
+        self.assertEqual(rsk.ASSET_DIR, rp.BUNDLE_ROOT / "rootssh")
+        self.assertEqual(webapp.HEADER_SERVER_VERSION if hasattr(webapp, "HEADER_SERVER_VERSION") else webapp.Handler.server_version, "TeslaRootSuite/1.1")
+
+
 class ImageApiTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.patcher = mock.patch.object(webapp, "ROOT", Path(self.tmp.name))
+        self.patcher = mock.patch.object(webapp, "EXPORTS_DIR", Path(self.tmp.name) / "exports")
         self.patcher.start()
 
     def tearDown(self):
@@ -949,7 +1131,7 @@ class ImageApiTests(unittest.TestCase):
             webapp.BUNDLE_LOCK.release()
 
 
-class UiAndRootsshKitTests(unittest.TestCase):
+class UiAndRootsshKitTests(RuntimeIsolatedTestCase):
     def test_ui_has_patch_tab_and_handlers(self):
         html = (ROOT / "ui" / "index.html").read_text(encoding="utf-8")
         for needle in ('data-sub="patches"', 'id="rsPanelPatches"', 'id="ptSentryState"', 'id="ptGroups"',

@@ -18,9 +18,11 @@ import threading
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-HELPER_PATH = ROOT / "helper.py"
-BACKUP_ROOT = ROOT / "backups"
+import runtime_paths as rpaths
+
+ROOT = rpaths.BUNDLE_ROOT                 # 只读资源根（源码运行时即仓库根；冻结包为 sys._MEIPASS）
+HELPER_PATH = ROOT / "helper.py"          # 仅源码运行用；冻结包走 `<exe> --helper`（见 run_privileged_helper）
+BACKUP_ROOT = rpaths.data_root() / "backups"   # 可写数据根：源码=仓库根，冻结包=用户数据目录 / TESLA_ROOT_DATA
 
 SECTOR_SIZE = 512                          # 负载粒度：始终是一个 512 字节的 REMOVE_CMD 扇区
 SUPPORTED_BLOCK_SIZES = (512, 4096)        # 设备逻辑块大小：512B 传统盘 或 4Kn 盘

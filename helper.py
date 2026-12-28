@@ -179,14 +179,24 @@ def _win_disk_geometry(fd: int):
     if not ok:
         err = ctypes.get_last_error()
         raise OSError(err, f"DeviceIoControl(DISK_GEOMETRY_EX) 失败（WinError {err}）")
-    _cyl, _media, _tracks, _spt, bytes_per_sector, disk_size = struct.unpack_from("<QIIIIQ", buf.raw, 0)
+    return _parse_win_geometry(buf.raw)
+
+
+def _parse_win_geometry(raw: bytes):
+    """解析 DISK_GEOMETRY_EX 缓冲区（纯函数，便于在非 Windows 上单测）。
+
+    返回 (n512, bytes_per_sector)：n512 是 512 字节单位的整盘扇区数 —— 与 macOS /
+    Linux / 普通文件分支及预检 meta 的口径一致。4Kn 盘上 disk_size // 4096 会小 8 倍，
+    绝不能拿它去和预检的 total_sectors 比较。
+    """
+    _cyl, _media, _tracks, _spt, bytes_per_sector, disk_size = struct.unpack_from("<QIIIIQ", raw, 0)
     if not bytes_per_sector:
         raise OSError(0, "设备报告的逻辑扇区大小为 0")
-    return int(disk_size // bytes_per_sector), int(bytes_per_sector)
+    return int(disk_size // SECTOR), int(bytes_per_sector)
 
 
 def device_geometry(fd: int, path: str):
-    """返回 (总扇区数, 逻辑块大小)。/dev 与 \\\\.\\PhysicalDriveN 走 ioctl，普通文件按 512B 扇区计算（测试用）。"""
+    """返回 (n512, bs)：n512 为 512 字节单位的整盘扇区数，bs 为真实逻辑块大小（512 / 4096）。/dev 与 \\\\.\\PhysicalDriveN 走 ioctl，普通文件按 512B 扇区计算（测试用）。"""
     sysname = platform.system()
     if path.startswith("/dev/") and sysname == "Darwin":
         import fcntl
@@ -260,15 +270,18 @@ def prepare_target(fd: int, device: str, sector: int, expected_n, result: dict):
         result["error"] = f"目标扇区必须为整盘 N-2（N={n}，收到 {sector}），拒绝操作"
         return None
     result["stage"] = "verify"
+    # 真实原始设备（/dev/rdiskN、PhysicalDriveN）不接受小于逻辑块的读：4Kn 盘上按 512 字节
+    # 读第 0 块会被内核直接拒绝（EINVAL / WinError 87）。所以先读整块，再取前 512 字节解析 MBR。
     try:
-        sector0 = _read_at(fd, 0, SECTOR)
+        first_block = _read_at(fd, 0, bs)
     except OSError as exc:
         result["error"] = f"读取扇区 0 失败：{describe_error(exc)}"
         return None
-    if len(sector0) != SECTOR:
-        result["error"] = "读取扇区 0 失败：返回字节数不足"
+    if len(first_block) != bs:
+        result["error"] = f"读取扇区 0 失败：返回字节数不足（{len(first_block)}/{bs} 字节）"
         return None
-    parts = parse_mbr(sector0)
+    result["mbr_block_size"] = bs
+    parts = parse_mbr(first_block[:SECTOR])
     if parts is None:
         result["error"] = "扇区 0 不是有效的 MBR（缺少 0x55AA 签名），拒绝操作"
         return None

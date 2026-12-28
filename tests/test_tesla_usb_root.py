@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -429,7 +430,11 @@ class HelperInspectTests(unittest.TestCase):
 
     def test_inspect_decodes_written_rootssh_payload(self):
         import rootssh_kit as rsk
-        cmd = rsk.trigger_command(["192.168.0.22"])
+        # trigger_command 会写 fixip_token：必须隔离运行时目录，不能污染仓库根目录的 rootssh_runtime/
+        with tempfile.TemporaryDirectory() as rt, mock.patch.dict(os.environ, {"ROOTSSH_RUNTIME": rt}):
+            cmd = rsk.trigger_command(["192.168.0.22"])
+            self.assertTrue(Path(rt, "fixip_token").is_file())
+        self.assertFalse((ROOT / "rootssh_runtime" / "fixip_token").exists(), "测试不应在仓库根写入 fixip_token")
         payload, layout = core.build_payload(cmd)
         with open(self.img, "r+b") as fh:
             fh.seek(8190 * 512)
@@ -603,6 +608,54 @@ class Helper4KnTests(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("只支持 512 或 4096", res["error"])
         self.assertEqual(self.img.read_bytes(), self.original)
+
+    def test_4kn_raw_device_rejects_sub_block_reads(self):
+        """回归：真实 4Kn 原始设备不接受 512 字节读（EINVAL / WinError 87）。
+
+        prepare_target 过去按 512 字节读第 0 块解析 MBR → 实盘 100% 失败。这里给 _read_at / _write_at
+        套上「只允许整块 4096 字节 I/O」的守卫（普通稀疏文件不会这样报错，所以旧测试抓不到）。
+        """
+        real_read, real_write = helper._read_at, helper._write_at
+        seen = []
+
+        def block_read(fd, offset, size):
+            seen.append(("r", offset, size))
+            if offset % 4096 or size % 4096:
+                raise OSError(22, "Invalid argument")      # 内核在 4Kn 盘上对非整块读写的拒绝
+            return real_read(fd, offset, size)
+
+        def block_write(fd, offset, data):
+            seen.append(("w", offset, len(data)))
+            if offset % 4096 or len(data) % 4096:
+                raise OSError(22, "Invalid argument")
+            return real_write(fd, offset, data)
+
+        with mock.patch.object(helper, "_read_at", side_effect=block_read), \
+             mock.patch.object(helper, "_write_at", side_effect=block_write):
+            rc, res = self.run_helper_inproc(self.write_args())
+            self.assertEqual(rc, 0, res.get("error"))
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["mbr_block_size"], 4096)
+            # 第 0 块必须整块读（4096），不能只读 512
+            self.assertIn(("r", 0, 4096), seen)
+            self.assertNotIn(("r", 0, 512), seen)
+            # 恢复同样整块
+            rc2, res2 = self.run_helper_inproc(self.restore_args(self.backup_file, res["original_sha256"]))
+            self.assertEqual(rc2, 0, res2.get("error"))
+            self.assertTrue(res2["ok"], res2)
+        self.assertEqual(self.img.read_bytes(), self.original)
+
+    def test_windows_geometry_returns_512byte_units_for_4kn(self):
+        """回归：_win_disk_geometry 曾返回 disk_size // bytes_per_sector（4Kn 上小 8 倍）→ 容量不匹配。"""
+        import struct as _struct
+        for bs in (512, 4096):
+            disk_size = 64 * 1024 * 1024
+            raw = _struct.pack("<QIIIIQ", 100, 12, 255, 63, bs, disk_size)
+            n, block = helper._parse_win_geometry(raw)
+            self.assertEqual(block, bs)
+            self.assertEqual(n, disk_size // 512, "总扇区数必须是 512 字节单位")
+        with self.assertRaises(OSError):
+            helper._parse_win_geometry(_struct.pack("<QIIIIQ", 0, 0, 0, 0, 0, 4096))
 
     def test_macos_geometry_normalizes_4kn_block_count_to_512_units(self):
         calls = []

@@ -28,8 +28,6 @@ import base64
 import json
 import os
 import struct
-import subprocess
-import sys
 import tempfile
 
 from . import transport as tr
@@ -984,6 +982,11 @@ def _revert():
             "steps": steps}
 
 
+def emit(o):
+    """CLI 输出：一行 JSON（ensure_ascii=False，便于中文提示直接阅读）。"""
+    print(json.dumps(o, ensure_ascii=False))
+
+
 # ---------------------------------------------------------------- 只读门禁（启用前强制）
 
 def preflight(transport=None):
@@ -1083,23 +1086,13 @@ def pull_bin(transport=None):
 # ---------------------------------------------------------------- 定位
 
 def locate(binpath):
-    """调用 qtcarserver.py 做本地定位。"""
-    py = sys.executable or "python"
-    tool = os.path.join(ROOT, "qtcarserver.py")
-    try:
-        p = subprocess.run([py, tool, "--bin", binpath],
-                           capture_output=True, text=True, timeout=120)
-        out = (p.stdout or "").strip()
-        if p.returncode != 0:
-            err = (p.stderr or out).strip()[-600:]
-            if "capstone" in err or "elftools" in err:
-                err += "\n提示：定位需要 capstone + pyelftools，执行 pip install capstone pyelftools"
-            return {"ok": False, "msg": err}
-        return json.loads(out)
-    except json.JSONDecodeError:
-        return {"ok": False, "msg": "定位工具输出无法解析：%s" % (p.stdout or "")[:300]}
-    except Exception as e:
-        return {"ok": False, "msg": "定位工具执行失败：%s" % e}
+    """本地定位 QtCarServer 偏移（纯本地、不访问车机）。
+
+    委托给同包的 patches.qtcar_locator（原来的独立脚本已并入包内）；缺 capstone /
+    pyelftools 时定位器回落到内置表并用文件实际字节核对，不符即返回 ok=False。
+    """
+    from . import qtcar_locator
+    return qtcar_locator.locate(binpath)
 
 
 def _pull_bin():

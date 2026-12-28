@@ -571,6 +571,48 @@ def _q(s):
 
 # ---------------------------------------------------------------- 只读门禁（启用前强制）
 
+def _preflight_probe_lines(lib_ids):
+    """生成只读探针的 shell 片段（echo __PF__ … echo __E__）。
+
+    输出协议（每行空格分隔）：
+      FS <var> <副本或原件大小> <原件大小> <路径>
+      PB <group_id> <补丁下标> <当前字节 hex>
+    """
+    vars_ = sorted({p["var"] for i in lib_ids for p in BY_ID[i]["patches"]})
+    lines = ["echo __PF__"]
+    for var in vars_:
+        f = FILES[var]
+        lines.append(
+            "if [ -f %s ]; then T=%s; else T=%s; fi; "
+            "printf 'FS %s %%s %%s %%s\\n' \"$(stat -c %%s \"$T\" 2>/dev/null)\" "
+            "\"$(stat -c %%s %s 2>/dev/null)\" \"$T\""
+            % (f["copy"], f["copy"], f["path"], var, f["path"]))
+        for gid in lib_ids:
+            for i, p in enumerate(BY_ID[gid]["patches"]):
+                if p["var"] != var:
+                    continue
+                n = len(p["old"]) // 2
+                lines.append("printf 'PB %%s %%s %%s\\n' %s %d \"$(od -An -v -tx1 -j %d -N %d \"$T\" "
+                             "2>/dev/null | tr -d ' \\n')\"" % (gid, i, p["off"], n))
+    lines.append("echo __E__")
+    return vars_, lines
+
+
+def _parse_preflight_body(body):
+    """解析 _preflight_probe_lines 的输出：返回 ({var: [tsz, osz, path]}, {"gid_idx": hex})。"""
+    fs, pb = {}, {}
+    for line in (body or "").splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        if parts[0] == "FS" and len(parts) >= 5:
+            # 协议是 FS <var> <tsz> <osz> <path>：var 在第 2 列，必须用它做 key
+            fs[parts[1]] = parts[2:]
+        elif parts[0] == "PB" and len(parts) >= 4:
+            pb["%s_%s" % (parts[1], parts[2])] = parts[3].lower()
+    return fs, pb
+
+
 def preflight(ids=None, transport=None):
     """只读探针：核对将被打补丁的文件（已有副本用副本，否则用原件）上每一处字节都是 old 或 new。
 
@@ -586,36 +628,12 @@ def preflight(ids=None, transport=None):
         lib_ids = [i for i in ids if KINDS[i] == "lib"]
         out = {"ok": True, "groups": {}, "missing": []}
         if lib_ids:
-            vars_ = sorted({p["var"] for i in lib_ids for p in BY_ID[i]["patches"]})
-            lines = ["echo __PF__"]
-            for var in vars_:
-                f = FILES[var]
-                lines.append(
-                    "if [ -f %s ]; then T=%s; else T=%s; fi; "
-                    "printf 'FS %%s %%s %%s %s\n' \"$(stat -c %%s \"$T\" 2>/dev/null)\" "
-                    "\"$(stat -c %%s %s 2>/dev/null)\" \"$T\""
-                    % (f["copy"], f["copy"], f["path"], var, f["path"]))
-                for gid in lib_ids:
-                    for i, p in enumerate(BY_ID[gid]["patches"]):
-                        if p["var"] != var:
-                            continue
-                        n = len(p["old"]) // 2
-                        lines.append("printf 'PB %%s %%s %%s\n' %s %d \"$(od -An -v -tx1 -j %d -N %d \"$T\" "
-                                     "2>/dev/null | tr -d ' \\n')\"" % (gid, i, p["off"], n))
-            lines.append("echo __E__")
+            vars_, lines = _preflight_probe_lines(lib_ids)
             ok, o, e = ssh_ok("; ".join(lines), timeout=120)
             if not ok or "__PF__" not in (o or ""):
                 return {"ok": False, "msg": "读取副本/原件字节失败：%s" % (e or "无输出"), "groups": {}}
             body = o.split("__PF__", 1)[1].split("__E__", 1)[0]
-            fs, pb = {}, {}
-            for line in body.splitlines():
-                p = line.split()
-                if not p:
-                    continue
-                if p[0] == "FS" and len(p) >= 5:
-                    fs[p[1]] = p[2:]
-                elif p[0] == "PB" and len(p) >= 4:
-                    pb["%s_%s" % (p[1], p[2])] = p[3].lower()
+            fs, pb = _parse_preflight_body(body)
             for gid in lib_ids:
                 miss, mism = [], []
                 for var in sorted({p["var"] for p in BY_ID[gid]["patches"]}):

@@ -63,6 +63,8 @@ python3 app.py --view rootssh   # 直接打开「车机 Root SSH」；深链 ?vi
 python3 app.py --no-browser --port 9000
 ```
 
+运行时数据位置：源码运行时默认在仓库根目录的 `backups/`、`exports/`、`rootssh_runtime/`（均已 `.gitignore`），可用环境变量 `TESLA_ROOT_DATA` 改到别处；PyInstaller 冻结包自动改用平台用户数据目录（macOS `~/Library/Application Support/TeslaRootSuite`、Windows `%APPDATA%\TeslaRootSuite`、Linux `~/.local/share/tesla-root-suite`），只读资源仍从包内解包目录读取（见 `runtime_paths.py`）。
+
 界面与 API **只监听 `127.0.0.1`**，并校验 `Host` / `Origin` / `Sec-Fetch-Site` 与页面注入的随机请求头 `X-Tesla-Root-Token`（每次启动重新生成）。**不要用 `file://` 直接双击 `ui/index.html` 当正式界面**（那种打开方式只进入静态演示模式）。
 
 ## 目录结构
@@ -77,6 +79,7 @@ tesla-root-suite/
 ├── car_kit.py             # Tailscale 入口后端（stage-1 命令生成、离线包构建）
 ├── rootssh_kit.py         # Root SSH 通道后端（动态密钥、HTTP+Token、asyncssh、隔离依赖安装）
 ├── rootssh_ops.py         # 运维业务层（配置开关、自定义命令、文件管理、AI 帮改）
+├── runtime_paths.py       # 只读资源根（BUNDLE_ROOT）与可写数据根（data_root）拆分：源码 / PyInstaller 冻结包通用
 ├── patches/               # 车机二进制补丁引擎
 │   ├── transport.py       # 统一 SSH 传输：动态密钥隧道（默认）/ Tailscale 主机
 │   ├── mcu_sentry.py      # A 区：哨兵回放 + GUI 守卫 + 实时画面 + preflight
@@ -88,7 +91,7 @@ tesla-root-suite/
 ├── ui/index.html          # 单文件前端（内联 CSS/JS，无外部依赖）
 ├── docs/                  # 逆向分析归档 + patches-guide.md + screenshots/
 ├── packaging/             # PyInstaller 统一打包说明与 spec 骨架（可选）
-└── tests/                 # 单元测试（含 test_patches.py，共 230 项）
+└── tests/                 # 单元测试（含 test_patches.py，共 240 项；1 项在缺少 asyncssh 时跳过）
 ```
 
 ## 一、U 盘 Root 写入
@@ -170,6 +173,10 @@ python3 -m unittest discover -s tests -v
 本项目采用 **MIT + NO CLAUDE License (MITNC-1.0)**（SPDX：`LicenseRef-MITNC-1.0`，source-available，非 OSI 开源），全文见 [LICENSE](LICENSE)。对非排除对象：可免费使用、复制、修改、合并、发布、分发、再许可和销售，需保留版权声明、许可声明与第 2 节排除条款；再分发或衍生作品必须继续受第 2 节约束。排除对象与完整条文以 `LICENSE` 为准。
 
 `patches/` 内的补丁偏移、哈希与固化为数据的代码页来自公开车机研究资料，本项目不主张对原始数据的独占权利，也不对其上游条款作任何重新许可；对外发布前请自行复核相关条款。
+
+## 变更记录
+
+- **1.1.1**：修复审查发现的 4 个实车/真盘必现问题 —— B 区 preflight 的 `FS` 输出协议（var 必须在第 2 列，否则 6 组全部被误报文件缺失）、A 区 `locate()` 引用已删除脚本与未定义 `ROOT`、A 区 CLI 缺少 `emit()`、helper 在 4Kn 设备上按 512 字节读 MBR（EINVAL / WinError 87）、Windows 4Kn 几何返回的单位（应为 512 字节单位）。补齐对应回归测试（含把探针命令交给真实 `sh` 执行的用例、给 helper 套「只允许整块 I/O」守卫的 4Kn 用例）；测试不再向仓库根写 `rootssh_runtime/`；新增 `runtime_paths.py` 拆分只读资源与可写数据目录。
 
 ## 已知限制
 

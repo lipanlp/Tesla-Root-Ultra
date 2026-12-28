@@ -35,8 +35,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-ROOT = Path(__file__).resolve().parent
-ASSET_DIR = ROOT / "rootssh"
+import runtime_paths as rpaths
+
+ROOT = Path(__file__).resolve().parent          # 源码目录（兼容旧引用）
+ASSET_DIR = rpaths.BUNDLE_ROOT / "rootssh"      # 只读模板：源码=仓库 rootssh/，冻结包=解包目录 rootssh/
 FIXIP_TEMPLATE = ASSET_DIR / "fixip.template.sh"
 
 TUNNEL_HOST = "127.0.0.1"
@@ -57,7 +59,7 @@ class KitError(Exception):
 # 运行时目录 / 端口
 # --------------------------------------------------------------------------- #
 def runtime_dir() -> Path:
-    raw = os.environ.get("ROOTSSH_RUNTIME") or str(ROOT / "rootssh_runtime")
+    raw = os.environ.get("ROOTSSH_RUNTIME") or str(rpaths.data_root() / "rootssh_runtime")
     path = Path(raw)
     path.mkdir(parents=True, exist_ok=True)
     try:

@@ -4,9 +4,13 @@
 
 ## 前置说明（务必先读）
 
-1. **macOS 提权写盘**：`usb_core.run_privileged_helper()` 在冻结模式下会执行 `<可执行文件> --helper <子命令> …`（`app.py` 的 `main()` 已识别 `--helper` 并转给 `helper.main()`），这样 `osascript … with administrator privileges` 起的是同一个二进制。若你改了入口逻辑，请保持这条通道可用。
+1. **macOS / Windows / Linux 提权写盘**：`usb_core.run_privileged_helper()` 在冻结模式下会执行 `<可执行文件> --helper <子命令> …`（`app.py` 的 `main()` 已识别 `--helper` 并转给 `helper.main()`），这样 `osascript … with administrator privileges` / UAC / pkexec 起的是同一个二进制。若你改了入口逻辑，请保持这条通道可用。
 2. **可选依赖无法在冻结包里 `pip install`**：`asyncssh`（反向 SSH 服务）与 `capstone` + `pyelftools`（跨固件定位）必须在**构建机**安装，PyInstaller 才会打进去；运行时界面上的「安装 asyncssh / 安装定位依赖」按钮在冻结包里不可用（`sys.executable -m pip` 不存在）。`rootssh_kit.deps_info()` 检测不到模块时界面会退回离线状态。
-3. **资源路径**：`app.py` 用 `ROOT = Path(__file__).resolve().parent` 找 `ui/`、`car/`、`rootssh/`。spec 把这三个目录作为数据文件放在包根目录，onefile 模式解包后 `__file__` 指向解包目录，路径可直接解析。运行时数据（`backups/`、`rootssh_runtime/`、`exports/`）会写到可执行文件旁边的解包目录或临时目录；onefile 的临时目录每次启动可能变化，**正式分发建议改用 onedir 模式**（把 `--onefile` 换成目录输出，并在 `dist/TeslaRootSuite/` 旁保留数据目录）。
+3. **只读资源与可写数据已拆开**（`runtime_paths.py`）：`BUNDLE_ROOT` 在源码运行时是仓库根、冻结运行时是 `sys._MEIPASS`，`ui/`、`car/`、`rootssh/` 作为数据文件放在包根即可被找到；`backups/`、`exports/`、`rootssh_runtime/`、离线包 `car/dist` 一律写到 `data_root()`：
+   - 环境变量 `TESLA_ROOT_DATA` 优先；
+   - 冻结包默认 macOS `~/Library/Application Support/TeslaRootSuite`、Windows `%APPDATA%\TeslaRootSuite`、Linux `~/.local/share/tesla-root-suite`；
+   - 源码运行仍是仓库根（布局不变）。
+   Tailscale 打包脚本在冻结模式下会先复制到 `data_root()/car/` 再使用（只读解包目录不可写 `dist/`）。onefile 与 onedir 都适用；onedir 启动更快，推荐。
 4. 本机未安装 PyInstaller，以下命令与 spec **未在本机构建验证**；首次构建请在一台干净机器上验证：启动、演示模式、真实 U 盘写入（授权弹窗 → helper 回读）、Root SSH 隧道、补丁页读取。
 
 ## 步骤
@@ -28,8 +32,8 @@ py -3 -m PyInstaller --noconfirm packaging\tesla-root-suite.spec
 
 `tesla-root-suite.spec` 做了三件事：
 
-- 入口 `../app.py`，`pathex=['..']`，`hiddenimports` 包含 `patches.*` 全部子模块与 `patches.transport`（它们由 `app.py` 在顶层导入，通常会被自动发现，显式列出更稳）；
-- `datas` 加入 `ui/`、`car/`、`rootssh/`；
+- 入口 `../app.py`，`pathex=['..']`，`hiddenimports` 包含 `patches.*` 全部子模块、`runtime_paths` 与其余顶层模块（它们由 `app.py` 在顶层导入，通常会被自动发现，显式列出更稳）；
+- `datas` 加入 `ui/`、`car/`、`rootssh/`（只读资源，运行时从 `sys._MEIPASS` 读取）；
 - 输出目录名 `TeslaRootSuite`。
 
 如果要把 `asyncssh` / `capstone` / `pyelftools` 打进包，构建机先安装它们；PyInstaller 会随导入自动收集。没装时不报错，只是这些可选功能在冻结包里显示为未安装。

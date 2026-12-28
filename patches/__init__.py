@@ -13,7 +13,7 @@ from __future__ import annotations
 
 __all__ = ["transport", "mcu_sentry", "qtcar_locator", "lib_groups", "sr_enhance"]
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 FIRMWARE_TESTED = "2026.26.200.11"
 FIRMWARE_FIXED_ROOT = "2026.38.5.13"
 

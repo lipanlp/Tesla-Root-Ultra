@@ -16,7 +16,7 @@ a = Analysis(
     hiddenimports=[
         "patches", "patches.transport", "patches.mcu_sentry", "patches.qtcar_locator",
         "patches.lib_groups", "patches.sr_enhance",
-        "car_kit", "rootssh_kit", "rootssh_ops", "usb_core", "helper",
+        "car_kit", "rootssh_kit", "rootssh_ops", "usb_core", "helper", "runtime_paths",
     ],
     hookspath=[],
     hooksconfig={},

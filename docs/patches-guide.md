@@ -9,6 +9,7 @@
 - 补丁引擎不直接持有 SSH 私钥或端口：`patches/transport.py` 提供 `Target` 与 `Transport`。
 - 默认 `tunnel`：`root@127.0.0.1:2200`，私钥在调用时从 `rootssh_kit.key_paths()["tesla"]` 读取（`rootssh_runtime/keys/id_tesla`，首次生成，0600），走「车机 Root SSH」页建立的反向隧道。该模式下 host / port / key / user 固定，**不接受**外部覆盖。
 - 可选 `tailscale`：`root@<host>:22`（默认 `tesla-mcu`），使用系统默认密钥（或 `--key` 指定的私钥），`StrictHostKeyChecking=accept-new`，known_hosts 写到 `rootssh_runtime/known_hosts_patch`。host 只允许 `[A-Za-z0-9._-]`，端口 1–65535，用户名 `[a-z_][a-z0-9_-]*`。
+- 运行数据目录：源码运行时默认 `<仓库>/rootssh_runtime/`（`keys/id_tesla` 等），冻结包或设置了 `TESLA_ROOT_DATA` 时为 `<data_root>/rootssh_runtime/`（见 `runtime_paths.py`）；`ROOTSSH_RUNTIME` 仍可单独覆盖。
 - 活动传输放在 `ContextVar` 里（`tr.using(transport)`）。API 每次请求构造 `Target` 传入；模块嵌套调用（`apply` → `apply_gui`）不传时沿用外层。测试用实现 `run / run_ok / check` 的替身即可。
 - 每个子模块的命令行入口：`python3 -m patches.mcu_sentry ...`、`python3 -m patches.lib_groups ...`、`python3 -m patches.sr_enhance ...`、`python3 -m patches.qtcar_locator ...`；公共参数 `--transport tunnel|tailscale --host HOST --port PORT --key PATH`。
 
@@ -206,3 +207,4 @@ CLI 的 `--apply` 不做 API 层那层 preflight 预检（直接调模块，模�
 - `SrDataTests`：28 处写入表与 18+10 数量、关键字节 6/10 处、路口鸟瞰数据与立即数、哈希门禁、合成 ELF 段表写入与非法布局、配色改写、zip 分发、preflight（原版哈希 / 缺文件 / 相机区哈希 / 已挂载 / side 非法 / 离线）、状态解析、`_keycheck`。
 - `LocatorTests`：内置表结构且与 `DEFAULT_PATCHES` 一致、缺依赖时字节核对、缺文件、`human()`。
 - `PatchApiTests` / `ImageApiTests` / `UiAndRootsshKitTests`：路由注册、参数与白名单校验、`OPS_LOCK` 冲突 409、启用前 preflight 强制 412、成功路径传参、异常后锁释放、回滚不需要 preflight、Tailscale 目标透传、镜像导出与非法输入 / 忙、UI 第⑥页元素与无硬编码密钥、依赖安装器参数。
+- 回归用例（v1.1.1）：`test_preflight_probe_command_uses_real_fs_protocol_in_shell`（把 B 区探针命令交给真实 `sh` 执行并把输出喂回 preflight）、`test_locate_delegates_to_in_package_locator` / `test_cli_entrypoint_emits_json_without_undefined_names`（A 区定位与 CLI）、`RuntimePathsTests`（只读资源根与可写数据根拆分）、`tests/test_tesla_usb_root.py` 的 `test_4kn_raw_device_rejects_sub_block_reads` 与 `test_windows_geometry_returns_512byte_units_for_4kn`（4Kn MBR 整块读、Windows 扇区单位）。
