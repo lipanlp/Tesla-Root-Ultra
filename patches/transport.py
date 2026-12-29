@@ -106,6 +106,9 @@ def resolve_target(spec: dict | None = None) -> Target:
     * 空 → 读环境变量 TESLA_PATCH_TRANSPORT / TESLA_PATCH_HOST / TESLA_PATCH_SSH_PORT，缺省 tunnel
     * mode=tunnel → 固定回环隧道（host/port/key/user 不接受外部覆盖）
     * mode=tailscale → host 默认 tesla-mcu，port 默认 22，key 可空（用系统默认密钥）
+      · 特例：port=2222（工具自己的 sshd_tesla 端口）且未显式给 key 时，用 rootssh_kit 生成的
+        id_tesla 密钥 —— 走「Tailscale IP + 2222 + id_tesla」，不依赖 tailnet 的 SSH ACL；
+        22 端口则仍是 Tailscale SSH（需要 tailnet ACL 里有允许 root 的 ssh 规则）。
     """
     spec = spec if isinstance(spec, dict) else {}
     mode = str(spec.get("mode") or os.environ.get(_ENV_MODE) or "tunnel").strip().lower()
@@ -117,7 +120,11 @@ def resolve_target(spec: dict | None = None) -> Target:
     port = spec.get("port")
     if port in (None, ""):
         port = os.environ.get(_ENV_PORT) or DEFAULT_SSH_PORT
-    return tailscale_target(str(host), port, spec.get("key") or None, str(spec.get("user") or "root"))
+    key = spec.get("key") or None
+    if not key and _validate_port(port) == int(rsk.CAR_SSHD_PORT):
+        # 2222 是本工具部署在车机上、只监听车机回环的 sshd_tesla；Tailscale userspace 转发会把它带到 tailnet IP:2222
+        key = str(rsk.key_paths()["tesla"])
+    return tailscale_target(str(host), port, key, str(spec.get("user") or "root"))
 
 
 # --------------------------------------------------------------------------- #
@@ -173,6 +180,11 @@ class Transport:
         if t.mode == "tunnel":
             return f"隧道 {t.user}@{t.host}:{t.port}（动态密钥 {t.key}）"
         return f"Tailscale {t.user}@{t.host}:{t.port}"
+
+    def argv(self, cmd: str, exe: str | None = None) -> list[str]:
+        """等价的 ssh 命令行（供需要自己 Popen 的调用方，例如 ③ 自定义命令的流式执行）。"""
+        exe = exe or _find_exe("ssh")
+        return [exe, *self._options("-p"), self._dest(), cmd]
 
     # ---- 执行 ----
     def run_bytes(self, cmd: str, timeout: float = 90, input_bytes: bytes | None = None):

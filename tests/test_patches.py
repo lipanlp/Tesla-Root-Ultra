@@ -30,6 +30,7 @@ sys.path.insert(0, str(ROOT))
 
 import app as webapp  # noqa: E402
 import rootssh_kit as rsk  # noqa: E402
+import rootssh_ops as rso  # noqa: E402
 import usb_core as core  # noqa: E402
 from patches import lib_groups, mcu_sentry, qtcar_locator, sr_enhance  # noqa: E402
 from patches import transport as tr  # noqa: E402
@@ -158,6 +159,33 @@ class TransportTests(unittest.TestCase):
         os.environ[tr._ENV_PORT] = "2201"
         t = tr.resolve_target(None)
         self.assertEqual((t.mode, t.host, t.port), ("tailscale", "from-env-host", 2201))
+
+    def test_tailscale_port_2222_uses_tool_id_tesla_key(self):
+        """2222 = 工具装的 sshd_tesla：未显式给 key 时自动用 rootssh_runtime 的 id_tesla，免 tailnet SSH ACL。"""
+        rsk.ensure_keys()
+        t = tr.resolve_target({"mode": "tailscale", "host": "tesla-mcu", "port": 2222})
+        self.assertEqual((t.mode, t.port, t.user), ("tailscale", 2222, "root"))
+        self.assertEqual(Path(t.key), rsk.key_paths()["tesla"])
+        # 22 端口仍是 Tailscale SSH：默认系统密钥
+        t22 = tr.resolve_target({"mode": "tailscale", "host": "tesla-mcu"})
+        self.assertEqual((t22.port, t22.key), (22, ""))
+        # 显式 key 优先
+        other = Path(self.tmp.name) / "other_key"
+        other.write_text("x", encoding="utf-8")
+        t2 = tr.resolve_target({"mode": "tailscale", "host": "tesla-mcu", "port": 2222, "key": str(other)})
+        self.assertEqual(t2.key, str(other))
+
+    def test_transport_argv_includes_dest_and_command(self):
+        rsk.ensure_keys()
+        via = tr.Transport(tr.resolve_target({"mode": "tailscale", "host": "tesla-mcu", "port": 2222}))
+        argv = via.argv("id -u", exe="/usr/bin/ssh")
+        self.assertEqual(argv[0], "/usr/bin/ssh")
+        self.assertEqual(argv[-2:], ["root@tesla-mcu", "id -u"])
+        self.assertIn("2222", argv)
+        tun = tr.Transport(tr.tunnel_target()).argv("echo hi", exe="/usr/bin/ssh")
+        self.assertEqual(tun[-1], "echo hi")
+        self.assertEqual(tun[-2], "root@127.0.0.1")
+        self.assertIn("2200", tun)
 
     def test_ssh_option_sets_differ_between_modes(self):
         tunnel = tr.Transport(tr.tunnel_target())._options("-p")
@@ -1238,6 +1266,199 @@ class UiAndRootsshKitTests(RuntimeIsolatedTestCase):
         self.assertEqual([a["id"] for a in patches.areas()], ["sentry", "groups", "sr"])
         self.assertEqual(len(patches.groups()), 7)
 
+
+
+class FakeOpsTransport:
+    """ops 层用的传输替身（形状同 patches.transport.Transport）。"""
+
+    def __init__(self, stdout="__TRS_BEGIN__\nFEATURE_x,true\n__TRS_END__\n", rc=0, up=True):
+        self.stdout, self.rc, self.up = stdout, rc, up
+        self.calls = []
+
+    def run(self, cmd, timeout=25):
+        self.calls.append(("run", cmd))
+        return self.rc, (self.stdout if self.rc == 0 else ""), ("" if self.rc == 0 else "boom")
+
+    def run_bytes(self, cmd, timeout=25, input_bytes=None):
+        self.calls.append(("raw", cmd, input_bytes))
+        return self.rc, self.stdout.encode("utf-8"), (b"" if self.rc == 0 else b"boom")
+
+    def check(self, timeout=8):
+        self.calls.append(("check",))
+        return self.up
+
+    def argv(self, cmd, exe=None):
+        self.calls.append(("argv", cmd))
+        return ["/usr/bin/ssh", "-p", "2222", "root@tesla-mcu", cmd]
+
+
+class OpsTransportTests(RuntimeIsolatedTestCase):
+    def test_default_context_uses_tunnel(self):
+        self.assertIsNone(rso._OPS_TARGET.get())
+        with mock.patch.object(rso.rsk, "tunnel_port_open", return_value=False):
+            self.assertFalse(rso._tunnel_ready())
+        self.assertIn("隧道未连通", rso._tunnel_error())
+
+    def test_ops_transport_context_switches_ready_up_run_and_raw(self):
+        fake = FakeOpsTransport()
+        with rso.ops_transport(fake):
+            self.assertTrue(rso._tunnel_ready())
+            self.assertNotIn("隧道未连通", rso._tunnel_error())
+            self.assertTrue(rso._remote_up())
+            res = rso._run_ssh("echo hi")
+            self.assertEqual(res["ok"], True)
+            self.assertEqual(res["rc"], 0)
+            self.assertIn("FEATURE_x,true", res["stdout"])
+            raw = rso._ssh_raw("cat > /x", input_bytes=b"abc")
+            self.assertEqual(raw["stdout"].decode("utf-8").splitlines()[0], "__TRS_BEGIN__")
+            self.assertEqual(raw["stderr"], b"")
+        self.assertIsNone(rso._OPS_TARGET.get())
+        self.assertIn(("raw", "cat > /x", b"abc"), fake.calls)
+        self.assertIn(("check",), fake.calls)
+        self.assertIn(("run", "echo hi"), fake.calls)
+
+    def test_ops_transport_failure_shapes(self):
+        fake = FakeOpsTransport(rc=5, up=False)
+        with rso.ops_transport(fake):
+            self.assertFalse(rso._remote_up())
+            res = rso._run_ssh("false")
+            self.assertEqual((res["ok"], res["rc"], res["stderr"]), (False, 5, "boom"))
+            raw = rso._ssh_raw("false")
+            self.assertEqual((raw["rc"], raw["stderr"]), (5, b"boom"))
+
+    def test_read_live_parses_csv_through_selected_transport(self):
+        fake = FakeOpsTransport(stdout="__TRS_BEGIN__\nFEATURE_autoshiftDREnabled,true\nNAME,v\n__TRS_END__\n")
+        with rso.ops_transport(fake):
+            vals, err = rso.read_live()
+        self.assertIsNone(err)
+        self.assertEqual(vals, {"FEATURE_autoshiftDREnabled": "true", "NAME": "v"})
+        self.assertIn("/usr/local/bin/ldvs", fake.calls[0][1])
+
+    def test_spawn_ssh_command_uses_transport_argv(self):
+        fake = FakeOpsTransport()
+        captured = {}
+
+        def fake_popen(argv, **kw):
+            captured["argv"] = argv
+            captured["kw"] = kw
+            return object()
+        with rso.ops_transport(fake), mock.patch.object(rso.subprocess, "Popen", side_effect=fake_popen):
+            rso._spawn_ssh_command("id -u")
+        self.assertEqual(captured["argv"], ["/usr/bin/ssh", "-p", "2222", "root@tesla-mcu", "id -u"])
+        self.assertIn(("argv", "id -u"), fake.calls)
+
+    def test_exec_job_thread_inherits_transport(self):
+        """回归：③ 自定义命令的 runner 在后台线程跑，必须显式继承执行通道（ContextVar 不跨线程）。"""
+        import time as _time
+        class LocalShellTransport(FakeOpsTransport):
+            def argv(self, cmd, exe=None):
+                self.calls.append(("argv", cmd))
+                return ["/bin/sh", "-c", cmd]
+        fake = LocalShellTransport()
+        with rso.ops_transport(fake):
+            res = rso.start_command("echo hello_ops_transport")
+            self.assertTrue(res["ok"], res)
+            jid = res["job"]["id"]
+        state = None; out = ""
+        for _ in range(60):
+            st = rso.command_job_status(jid)
+            state = (st.get("job") or {}).get("state"); out = (st.get("job") or {}).get("output") or ""
+            if state != "running": break
+            _time.sleep(0.05)
+        self.assertEqual(state, "done", st)
+        self.assertIn("hello_ops_transport", out)
+        self.assertIn(("argv", "echo hello_ops_transport"), fake.calls)
+
+    def test_start_command_offline_message_for_tailscale(self):
+        fake = FakeOpsTransport(rc=0)
+        with rso.ops_transport(fake):
+            res = rso.start_command("echo hi")
+        self.assertTrue(res["ok"], res)
+        # 清理作业，避免残留线程
+        rso.stop_command(res.get("id"))
+
+
+class OpsTransportApiTests(RuntimeIsolatedTestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        rsk.ensure_keys()        # 2222 端口规则会用 id_tesla，先确保密钥存在（临时 runtime 里生成）
+
+    def test_config_dump_forwards_tailscale_target_to_ops_context(self):
+        seen = {}
+
+        def fake_dump():
+            seen["target"] = rso._OPS_TARGET.get()
+            return {"offline": False, "total": 1, "items": []}
+
+        with mock.patch.object(rso, "dump_config", side_effect=fake_dump):
+            code, body = webapp.api_rootssh_config_dump({"transport": {"mode": "tailscale", "host": "tesla-mcu", "port": 2222}})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["ok"])
+        tgt = seen["target"]
+        self.assertEqual((tgt.mode, tgt.host, tgt.port), ("tailscale", "tesla-mcu", 2222))
+        self.assertEqual(Path(tgt.key), rsk.key_paths()["tesla"])
+        self.assertIsNone(rso._OPS_TARGET.get(), "请求结束后上下文必须复位")
+
+    def test_default_body_keeps_tunnel(self):
+        seen = {}
+        with mock.patch.object(rso, "dump_config", side_effect=lambda: seen.setdefault("target", rso._OPS_TARGET.get()) or {}):
+            code, _ = webapp.api_rootssh_config_dump({})
+        self.assertEqual(code, 200)
+        self.assertIsNone(seen["target"])
+        with mock.patch.object(rso, "dump_config", side_effect=lambda: seen.__setitem__("target2", rso._OPS_TARGET.get()) or {}):
+            code2, _ = webapp.api_rootssh_config_dump({"transport": "tunnel"})
+        self.assertEqual(code2, 200)
+        self.assertIsNone(seen["target2"])
+
+    def test_invalid_transport_rejected_before_calling_ops(self):
+        with mock.patch.object(rso, "dump_config") as fn:
+            for spec in ("evil", {"mode": "evil"}, {"mode": "tailscale", "host": "bad host"}, 7):
+                code, body = webapp.api_rootssh_config_dump({"transport": spec})
+                self.assertEqual(code, 400, (spec, body))
+                self.assertFalse(body["ok"])
+        fn.assert_not_called()
+
+    def test_write_exec_files_endpoints_wrapped(self):
+        """config-write 也应在 tailscale 上下文里执行（不是只有 config dump）。"""
+        captured_ok = {"n": 0}
+
+        def fake_read_live():
+            captured_ok["ctx"] = rso._OPS_TARGET.get()
+            captured_ok["n"] += 1
+            # 第一次读（写前旧值）为 false；写后回读为 true
+            return {"FEATURE_autoshiftDREnabled": "false" if captured_ok["n"] == 1 else "true"}, None
+
+        with mock.patch.object(rso, "read_live", side_effect=fake_read_live), \
+             mock.patch.object(rso, "_run_ssh", return_value={"ok": True, "rc": 0, "stdout": "__TRS_RC=0\n", "stderr": "", "output": "__TRS_RC=0\n"}), \
+             mock.patch.object(rso, "log_change"):
+            code, res = webapp.api_rootssh_config_write({"key": "FEATURE_autoshiftDREnabled", "value": "true",
+                                                         "transport": {"mode": "tailscale", "host": "tesla-mcu", "port": 2222}})
+        self.assertEqual(code, 200, res)
+        self.assertEqual(captured_ok["ctx"].port, 2222)
+        self.assertIsNone(rso._OPS_TARGET.get())
+
+    def test_exec_endpoint_wrapped_with_transport(self):
+        seen = {}
+
+        def fake_start(command, timeout=120):
+            seen["target"] = rso._OPS_TARGET.get()
+            seen["command"] = command
+            return {"ok": True, "id": "job1"}
+
+        with mock.patch.object(rso, "start_command", side_effect=fake_start):
+            code, res = webapp.api_rootssh_exec({"command": "id", "transport": {"mode": "tailscale", "host": "tesla-mcu", "port": 2222}})
+        self.assertEqual(code, 200, res)
+        self.assertEqual(seen["command"], "id")
+        self.assertEqual((seen["target"].mode, seen["target"].port), ("tailscale", 2222))
+        self.assertIsNone(rso._OPS_TARGET.get())
+
+    def test_ui_has_port_field_and_rsapi_transport_injection(self):
+        html = (ROOT / "ui" / "index.html").read_text(encoding="utf-8")
+        for needle in ('id="ptPort"', "执行通道（②~⑥ 通用）", "localOnly",
+                       'rsApi("/api/rootssh/config", {})', "port: 2222", "2~⑥" if False else "②~⑤ 页的读取/写入/命令/文件"):
+            self.assertIn(needle, html, needle)
+        self.assertIn('"/api/rootssh/config": api_rootssh_config_dump', (ROOT / "app.py").read_text(encoding="utf-8"))
 
 if __name__ == "__main__":
     unittest.main()

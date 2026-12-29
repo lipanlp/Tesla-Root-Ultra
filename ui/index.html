@@ -513,6 +513,8 @@ select.text-input{font-family:inherit;font-size:12.5px;appearance:none;cursor:po
 .pt-radio{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:#c6cedc;cursor:pointer}
 .pt-host{width:170px;opacity:1}
 .pt-host:disabled{opacity:.45}
+.pt-port{width:74px;opacity:1}
+.pt-port:disabled{opacity:.45}
 .pt-grid{display:grid;gap:10px;grid-template-columns:repeat(auto-fill,minmax(320px,1fr))}
 .pt-group{border:1px solid var(--line);border-radius:12px;padding:12px 13px;background:var(--inset)}
 .pt-group h4{margin:0;font-size:13.5px;line-height:1.5}
@@ -1101,14 +1103,16 @@ exit</code><button type="button" class="copy-btn" data-action="copy" data-label=
 
       <section class="card">
         <div class="card-head">
-          <div class="card-title"><div><h2>补丁执行通道</h2><p>默认走「Root SSH」动态密钥隧道 127.0.0.1:2200；也可切到 Tailscale 主机（使用系统默认密钥）</p></div></div>
+          <div class="card-title"><div><h2>执行通道（②~⑥ 通用）</h2><p>② 配置开关 · ③ 自定义命令 · ④ 文件管理 · ⑤ AI 帮改 · ⑥ 补丁 · 清理 都按这里选的通道执行。默认走「Root SSH」动态密钥隧道 127.0.0.1:2200；也可切到 Tailscale 主机</p></div></div>
         </div>
         <div class="pt-transport">
           <label class="pt-radio"><input type="radio" name="ptMode" value="tunnel" checked> 本地反向 SSH 隧道</label>
           <label class="pt-radio"><input type="radio" name="ptMode" value="tailscale"> Tailscale 主机</label>
           <input id="ptHost" class="text-input pt-host" type="text" value="tesla-mcu" placeholder="tesla-mcu" spellcheck="false" autocomplete="off" disabled>
+          <label class="pt-radio">端口 <input id="ptPort" class="text-input pt-port" type="text" value="2222" inputmode="numeric" autocomplete="off" spellcheck="false" disabled></label>
           <button type="button" class="btn ghost sm" data-action="pt-status-all">全部读取现状</button>
         </div>
+        <div class="rs-info">Tailscale 模式：主机默认 <code>tesla-mcu</code>。<b>2222</b> = 本工具装在车机上的 sshd_tesla（自动用 <code>rootssh_runtime/keys/id_tesla</code>，<b>不用改 tailnet ACL</b>，推荐）；<b>22</b> = Tailscale 自带 SSH（需在 Tailscale 后台 Access controls 允许 ssh 到 root）。切换后 ②~⑤ 页的读取/写入/命令/文件与清理也走同一通道；选了 Tailscale 而它不可达时会直接报错，不会悄悄回落隧道。</div>
         <div class="rs-info">定位器依赖（可选，仅换固件重定位 QtCarServer 偏移时需要）：<span id="ptDeps">未检测</span>
           <button type="button" class="btn ghost xs" data-action="pt-install-deps">安装 capstone + pyelftools</button>
         </div>
@@ -1276,7 +1280,7 @@ const S = {
     demoCmd: null, demoFiles: null, demoUsbWritten: false, demoCfgInit: false,
   },
   pt: {
-    mode: "tunnel", host: "tesla-mcu", side: 2, logs: [],
+    mode: "tunnel", host: "tesla-mcu", port: 2222, side: 2, logs: [],
     status: { sentry: null, groups: {}, sr: null },
     preflight: { sentry: null, groups: {}, sr: null },
   },
@@ -2460,6 +2464,14 @@ function initCarView() {
  * ------------------------------------------------------------------ */
 function rsApi(path, body) {
   if (S.demo) return demoRsApi(path, body);
+  // ②~⑤ / 清理：自动带上「执行通道」里选定的 transport（body 已带的不覆盖）；
+  // ① 通道本身的电脑端控制（起停服务 / 造 U 盘 / 依赖安装）不走远端 transport。
+  if (body && typeof body === "object" && S.pt && path.indexOf("/api/rootssh/") === 0 && !("transport" in body)) {
+    const localOnly = ["/api/rootssh/start", "/api/rootssh/stop", "/api/rootssh/make-usb", "/api/rootssh/nics",
+      "/api/rootssh/inspect", "/api/rootssh/restore", "/api/rootssh/open-terminal",
+      "/api/rootssh/install-deps", "/api/rootssh/install-patch-deps"];
+    if (localOnly.indexOf(path) < 0) body = Object.assign({}, body, { transport: ptTransportSpec() });
+  }
   return api(path, body);
 }
 function rsState() { return S.rs.state || {}; }
@@ -3060,7 +3072,7 @@ async function rsLoadConfig(silent) {
   rsRenderCfg();
   let res = null;
   try {
-    res = await rsApi("/api/rootssh/config", undefined);
+    res = await rsApi("/api/rootssh/config", {});
   } catch (e) {
     res = { ok: false, error: "请求失败：" + e };
   }
@@ -4464,7 +4476,7 @@ function mockState() {
   }];
   return {
     ok: true,
-    app: { name: "Tesla Root Suite", version: "1.1.5", repo: "" },
+    app: { name: "Tesla Root Suite", version: "1.1.6", repo: "" },
     platform: "darwin", platform_label: "macOS · 演示数据", running_as_root: false,
     elevation: { can_write: true, method: "demo", label: "演示模式 · 模拟管理员授权" },
     fixed_in: "2026.38.5.13", tested_in: "2026.26.6.5 / 2026.26.200.11 / 2026.26.300.12",
@@ -4487,12 +4499,12 @@ function mockState() {
  * ⑥ 车机补丁（A 哨兵回放 / B 七组库补丁 / C SR 增强）与离线镜像导出
  * ------------------------------------------------------------------ */
 function ptTransportSpec() {
-  return S.pt.mode === "tailscale"
-    ? { mode: "tailscale", host: (S.pt.host || "tesla-mcu").trim() || "tesla-mcu" }
-    : { mode: "tunnel" };
+  if (S.pt.mode !== "tailscale") return { mode: "tunnel" };
+  const p = Number(String(S.pt.port == null ? "" : S.pt.port).trim());
+  return { mode: "tailscale", host: (S.pt.host || "tesla-mcu").trim() || "tesla-mcu", port: (p >= 1 && p <= 65535) ? p : 2222 };
 }
 function ptTransportLabel() {
-  return S.pt.mode === "tailscale" ? ("Tailscale · " + ((S.pt.host || "tesla-mcu").trim() || "tesla-mcu")) : "本地隧道 127.0.0.1:2200";
+  return S.pt.mode === "tailscale" ? ("Tailscale · " + ((S.pt.host || "tesla-mcu").trim() || "tesla-mcu") + ":" + (S.pt.port || 2222)) : "本地隧道 127.0.0.1:2200";
 }
 async function ptApi(path, body) {
   if (S.demo) return demoPatchApi(path, body);
@@ -4520,6 +4532,8 @@ function ptStepsHtml(steps) {
 function ptRenderTransport() {
   const host = $("#ptHost");
   if (host) host.disabled = S.pt.mode !== "tailscale";
+  const portEl = $("#ptPort");
+  if (portEl) { portEl.disabled = S.pt.mode !== "tailscale"; if (document.activeElement !== portEl) portEl.value = String(S.pt.port || 2222); }
   const modeEls = $$('input[name="ptMode"]');
   modeEls.forEach((el) => { el.checked = el.value === S.pt.mode; });
   const deps = $("#ptDeps");
@@ -5055,6 +5069,7 @@ function bindEvents() {
     else if (t.matches && t.matches("#rsAiCands input[data-ai-check]")) { rsAiUpdateCount(); }
     else if (t.name === "ptMode") { S.pt.mode = t.value === "tailscale" ? "tailscale" : "tunnel"; ptRenderTransport(); ptLog("通道切换为 " + ptTransportLabel()); }
     else if (t.id === "ptSide") { S.pt.side = Number(t.value) || 0; ptLog("路口鸟瞰门限 side=" + S.pt.side + "（下次启用/读取时生效）"); }
+    else if (t.id === "ptPort") { const n = parseInt(t.value, 10); S.pt.port = (n >= 1 && n <= 65535) ? n : 2222; t.value = String(S.pt.port); ptLog("执行通道端口设为 " + S.pt.port + "（②~⑥ 生效）"); }
   });
 
   document.addEventListener("input", (e) => {

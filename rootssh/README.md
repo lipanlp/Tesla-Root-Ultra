@@ -123,6 +123,7 @@ python3 app.py --view rootssh
 - AI：`/api/rootssh/ai/{config,test,match,write}`
 - 依赖：`/api/rootssh/install-deps`（asyncssh）、`/api/rootssh/install-patch-deps`（capstone + pyelftools）
 - 后路：`POST /api/rootssh/unroot`（`{apply:false}` 只读检查；`{apply:true, keep_tailscale?:true}` 下发清理并还原，成功后同时停掉本机 HTTP / 反向 SSH 服务）
+- 执行通道：②~⑤ / 清理 / 补丁的 API 都接受可选的 `transport` 字段：缺省或 `{"mode":"tunnel"}` = 本地反向 SSH 隧道 `127.0.0.1:2200`；`{"mode":"tailscale","host":"tesla-mcu","port":2222}` = 经 Tailscale 连车机的 `sshd_tesla`（自动用 `rootssh_runtime/keys/id_tesla`）；`port:22` = Tailscale SSH（需 tailnet ACL 允许 ssh root）。UI 在「⑥ 车机补丁 → 执行通道（②~⑥ 通用）」切换，②~⑤ 的请求会由 `rsApi()` 自动带上该字段。
 - 补丁：`/api/patches/{status,preflight}`、`/api/patches/sentry/{apply,revert,live/apply,live/revert,locate}`、`/api/patches/groups/{list,apply,revert}`、`/api/patches/sr/{apply,revert}`（写接口全部持 `OPS_LOCK`，启用前强制 preflight，不通过返回 412）
 
 `/api/state` 的 `rootssh` 字段聚合了网卡、服务状态、依赖、fixip 元信息、AI 配置（脱敏）与隧道状态。

@@ -128,6 +128,8 @@ python3 usb_core.py --hex --command '/bin/sh -c "printf usb-cmd-ok >/run/usb-cmd
 - 配置写入只允许内置 320 项候选表中的键，写入后立即 `lv` 回读；文件保存前备份 `.bak`；AI 只能给候选与建议值，写入需确认并回读校验。
 - 详细步骤、端口表、排障见 [rootssh/README.md](rootssh/README.md) 与 [rootssh/catalog.tsv](rootssh/catalog.tsv)。
 
+**执行通道（②~⑥ 通用）**：默认走本地反向 SSH 隧道 `127.0.0.1:2200`（电脑和车机同一 Wi‑Fi/热点）。在「⑥ 车机补丁 → 执行通道（②~⑥ 通用）」切到 **Tailscale 主机** 后，② 配置开关、③ 自定义命令、④ 文件管理、⑤ AI 帮改、⑥ 补丁、清理车机全部改走 Tailscale：端口填 **2222**（本工具装在车机上的 `sshd_tesla`，后端自动用 `rootssh_runtime/keys/id_tesla`，不用改 tailnet ACL，推荐）或 **22**（Tailscale 自带 SSH，需要在 Tailscale 后台 Access controls 里有允许 ssh 到 `root` 的规则）。选了 Tailscale 而主机不可达时会明确报错，不会悄悄回落到隧道。
+
 ## 四、车机补丁引擎（⑥ 车机补丁）
 
 完整原理、哈希门禁与回滚手册见 **[docs/patches-guide.md](docs/patches-guide.md)**。要点：
@@ -177,6 +179,7 @@ python3 -m unittest discover -s tests -v
 
 ## 变更记录
 
+- **1.1.6**：**执行通道 ②~⑥ 通用** —— 「⑥ 车机补丁 → 执行通道」的隧道 / Tailscale 选择现在对 ② 配置开关、③ 自定义命令、④ 文件管理、⑤ AI 帮改、「清理车机」同样生效（各 API 的 `transport` 字段；`rootssh_ops` 加了 `ops_transport()` ContextVar 与 `_run_ssh/_ssh_raw/_remote_up` 包装，③ 的后台线程显式继承通道）。Tailscale 模式新增端口输入（默认 **2222** = 工具自己的 sshd_tesla，自动用 `rootssh_runtime/keys/id_tesla`，**不需要改 tailnet ACL**；填 22 = Tailscale SSH，需 ACL 允许 ssh root）。选了 Tailscale 而不可达时直接报「执行通道不可达」而不回落隧道。
 - **1.1.5**：Tailscale kit 适配真车 —— ① 真车 `/var`、`/home` 是 `noexec` 挂载，新增 `ensure_bin_exec`，并让生成的 `ts` 包装器与 `start-tailscaled.sh` 在执行前自检：不能执行时把 `$INSTALL_DIR/bin` 自 bind-mount 并 `remount,bind,exec`（重启后脚本自动重挂）；② 该车 rootfs 只读、用 runit，没有 systemd / 可写 rc.local / cron / local.d，kit 装不了开机自启（安装输出 `开机自启 : none`）；`fixip.sh` 末尾现在会在检测到已安装的 Tailscale kit 时顺带拉起 `tailscaled`（重新插拔 U 盘重建 Root 通道时，Tailscale 一起恢复）。
 - **1.1.4**：修「② 车机配置开关」在真实车机上的回读误报 —— 车机 `ldvs` 输出是 `Name,Value` CSV（值里可再含逗号/等号），原 `parse_ldvs` 只按 `=` 切分，导致 `read_live()` 拿不到值、`sdv` 写入成功后回读为空被误报「写入失败」，初读值也存成了无效条目；现在 CSV 与 `key=value` 两种格式都支持（以行内最先出现的 `,` 或 `=` 为分隔符，跳过 `Name,Value` 表头）。
 - **1.1.3**：修两个实车使用中暴露的问题 —— ① 补丁组「读取现状」在共享副本还没生成时（drivemodes / summon / fsd 首次启用前）只读 `/var/car-menu` 副本，被误判成「字节不符（unknown）」→ 现在副本缺失时回落到 `/usr` 原件只读核对（preflight 不变）；② `service_start()` 原来每次启动服务都轮换 `id_rev`，导致「停止后台服务 → 只启动 SSH 通道」或重启本工具后，车机上已在跑的 revwatch 认证一直失败 → 现在只有「一键制作 U 盘」（`fresh_keys=True`）才轮换；另修 `find_port()` 未设 `SO_REUSEADDR` 导致刚退出旧进程后端口被误判占用而顺延的问题。

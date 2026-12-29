@@ -17,10 +17,76 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 
 import rootssh_kit as rsk
+from patches import transport as _ptransport
+
+# --------------------------------------------------------------------------- #
+# 执行通道（②~⑤ / 清理 共用）
+#   · 默认（None）：本地反向 SSH 隧道 127.0.0.1:2200（与原行为完全一致）
+#   · 传 patches.transport.Target / Transport：经 Tailscale（或自定义）SSH 执行
+# 由 app.py 在每次请求里通过 ops_transport(target) 设定（ContextVar，线程/上下文隔离）。
+# --------------------------------------------------------------------------- #
+_OPS_TARGET: ContextVar = ContextVar("rootssh_ops_target", default=None)
+
+
+@contextmanager
+def ops_transport(target=None):
+    """在 with 块内把远程命令切到 target（None = 默认本地隧道）。"""
+    token = _OPS_TARGET.set(target)
+    try:
+        yield target
+    finally:
+        _OPS_TARGET.reset(token)
+
+
+def _tr():
+    """当前请求的 Transport；None 表示走默认隧道。
+
+    接受：patches.transport.Target（包成 Transport）、Transport、或任何实现了
+    run / run_bytes / check / argv 的替身（测试用 MockTransport 等）。
+    """
+    t = _OPS_TARGET.get()
+    if t is None:
+        return None
+    if isinstance(t, _ptransport.Target):
+        return _ptransport.Transport(t)
+    return t
+
+
+def _run_ssh(cmd, timeout=25):
+    """等价于 rsk.run_ssh（返回 {ok, rc, stdout, stderr, output, error}），但尊重当前执行通道。"""
+    tr = _tr()
+    if tr is None:
+        return rsk.run_ssh(cmd, timeout=timeout)
+    rc, out, err = tr.run(cmd, timeout=timeout)
+    return {"ok": rc == 0, "rc": rc, "stdout": out, "stderr": err,
+            "output": (out + err) if err else out, "error": None}
+
+
+def _ssh_raw(cmd, timeout=25, input_bytes=None):
+    """等价于 rsk.ssh_raw（返回 {rc, stdout: bytes, stderr: bytes}）。"""
+    tr = _tr()
+    if tr is None:
+        return rsk.ssh_raw(cmd, timeout=timeout, input_bytes=input_bytes)
+    rc, out_b, err_b = tr.run_bytes(cmd, timeout=timeout, input_bytes=input_bytes)
+    return {"rc": rc, "stdout": out_b, "stderr": err_b}
+
+
+def _remote_up():
+    """车机通道是否可用：默认隧道看 rsk.tunnel_up()；选了执行通道就做一次 echo 探测。"""
+    tr = _tr()
+    if tr is None:
+        return rsk.tunnel_up()
+    try:
+        return tr.check(timeout=8)
+    except Exception:  # noqa: BLE001
+        return False
+
 
 CATALOG_PATH = rsk.ASSET_DIR / "catalog.tsv"
 MAX_EDIT_BYTES = 1_000_000
@@ -37,10 +103,14 @@ def _now_iso() -> str:
 
 
 def _tunnel_error() -> str:
+    if _OPS_TARGET.get() is not None:
+        return "车机 Tailscale 主机不可达：请确认 Mac 已登录 tailnet、车机在线，且主机/端口/密钥正确"
     return "隧道未连通：请先在「① U 盘 / SSH 通道」启动 SSH 并完成 U 盘触发"
 
 
 def _tunnel_ready() -> bool:
+    if _OPS_TARGET.get() is not None:
+        return True      # 选了执行通道：直接尝试，失败时由 ssh 返回具体错误
     return rsk.tunnel_port_open()
 
 
@@ -151,7 +221,7 @@ def parse_ldvs(text: str) -> dict:
 
 
 def read_live() -> tuple[dict | None, str | None]:
-    res = rsk.run_ssh(
+    res = _run_ssh(
         "printf '__TRS_BEGIN__\\n'; /usr/local/bin/ldvs; printf '\\n__TRS_END__\\n'",
         timeout=30,
     )
@@ -236,7 +306,7 @@ def write_item(key, value, live: dict | None = None) -> dict:
         "printf '__TRS_SDV_BEGIN__\\n'; /usr/local/bin/sdv %s %s; "
         "echo \"__TRS_RC=$?\"; printf '__TRS_SDV_END__\\n'"
     ) % (rsk.shq(key), rsk.shq(value))
-    res = rsk.run_ssh(cmd, timeout=25)
+    res = _run_ssh(cmd, timeout=25)
     out = res["stdout"]
     m = re.search(r"__TRS_RC=(-?\d+)", out)
     sdv_rc = int(m.group(1)) if m else None
@@ -254,15 +324,15 @@ def write_item(key, value, live: dict | None = None) -> dict:
 
 def dump_config() -> dict:
     items = load_catalog()
-    up = rsk.tunnel_up()
+    up = _remote_up()
     live = None
     err = None
     if up:
         live, err = read_live()
     if live:
         save_initial(live)
-    elif err is None and not up:
-        err = None
+    elif _OPS_TARGET.get() is not None and not up:
+        err = "执行通道不可达：请确认所选 Tailscale 主机/端口可达、Mac 已登录 tailnet、车机在线"
     initial = load_initial()
     initial_exists = initial_path().exists()
     out: list[dict] = []
@@ -353,9 +423,9 @@ def probe_car() -> dict:
     }
     out: dict = {}
     for name, cmd in cmds.items():
-        res = rsk.run_ssh(cmd, timeout=20)
+        res = _run_ssh(cmd, timeout=20)
         out[name] = (res["stdout"] or res["stderr"] or "").strip()[:1500]
-    return {"ok": True, "tunnel": rsk.tunnel_up(), "result": out}
+    return {"ok": True, "tunnel": _remote_up(), "result": out}
 
 
 # --------------------------------------------------------------------------- #
@@ -367,6 +437,13 @@ _cmd_seq = 0
 
 
 def _spawn_ssh_command(cmd: str):
+    tr = _tr()
+    if tr is not None:
+        try:
+            argv = tr.argv(cmd)
+        except _ptransport.TransportError as exc:
+            raise rsk.KitError(str(exc)) from exc
+        return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     exe = rsk._exe("ssh")
     args = rsk.ssh_base_args()
     return subprocess.Popen(
@@ -413,9 +490,12 @@ def start_command(command, timeout: float = 120) -> dict:
     if not _tunnel_ready():
         return {"ok": False, "error": _tunnel_error()}
     try:
-        rsk._exe("ssh")
-        rsk.ssh_base_args()
-    except rsk.KitError as exc:
+        if _tr() is not None:
+            _tr().argv("true")
+        else:
+            rsk._exe("ssh")
+            rsk.ssh_base_args()
+    except (rsk.KitError, _ptransport.TransportError) as exc:
         return {"ok": False, "error": str(exc)}
     try:
         timeout = max(5.0, min(float(timeout or 120), 600.0))
@@ -427,6 +507,7 @@ def start_command(command, timeout: float = 120) -> dict:
         "id": job_id, "command": cmd, "state": "running", "output": "", "rc": None,
         "error": None, "started_at": time.time(), "finished_at": None, "proc": None,
         "stop_requested": False, "timed_out": False,
+        "_transport": _OPS_TARGET.get(),   # 新线程不会继承 ContextVar，必须显式带到 runner 线程
     }
     with _cmd_lock:
         # 清理过期任务
@@ -437,6 +518,7 @@ def start_command(command, timeout: float = 120) -> dict:
         _cmd_jobs[job_id] = job
 
     def runner():
+        _OPS_TARGET.set(job.get("_transport"))   # 让后台线程里的 _spawn_ssh_command 走同一个执行通道
         try:
             proc = _spawn_ssh_command(cmd)
         except Exception as exc:  # noqa: BLE001
@@ -565,7 +647,7 @@ def _human_size(size: int) -> str:
 
 
 def _remote_size(path: str) -> tuple[int | None, str | None]:
-    res = rsk.run_ssh("wc -c < " + rsk.shq(path), timeout=15)
+    res = _run_ssh("wc -c < " + rsk.shq(path), timeout=15)
     if res["rc"] != 0:
         return None, (res["stderr"] or res["stdout"] or "无法读取文件大小").strip()[:200]
     m = re.search(r"(\d+)", res["stdout"])
@@ -609,7 +691,7 @@ def list_dir(path: str) -> dict:
         return {"ok": False, "error": str(exc)}
     if not _tunnel_ready():
         return {"ok": False, "error": _tunnel_error(), "path": p}
-    res = rsk.run_ssh("LC_ALL=C ls -la " + rsk.shq(p) + " 2>&1", timeout=20)
+    res = _run_ssh("LC_ALL=C ls -la " + rsk.shq(p) + " 2>&1", timeout=20)
     out = res["stdout"]
     if res["rc"] != 0 or any(x in out for x in ("Permission denied", "Connection refused", "No such file", "not found")):
         first = next((ln.strip() for ln in out.replace("\r", "").split("\n") if ln.strip()), "")
@@ -635,7 +717,7 @@ def read_file(path: str, max_bytes: int = MAX_EDIT_BYTES) -> dict:
         return {"ok": False, "error": f"读取失败：{err}", "path": p}
     if size > max_bytes:
         return {"ok": False, "error": f"文件过大（{_human_size(size)}，在线编辑上限 {_human_size(max_bytes)}），请用「导出选中」下载", "path": p, "size": size}
-    raw = rsk.ssh_raw("cat " + rsk.shq(p), timeout=30)
+    raw = _ssh_raw("cat " + rsk.shq(p), timeout=30)
     if raw["rc"] != 0:
         msg = (raw["stderr"] or raw["stdout"] or b"").decode("utf-8", "replace").strip()
         return {"ok": False, "error": msg[:300] or "读取文件失败", "path": p}
@@ -664,7 +746,7 @@ def save_file(path: str, content: str) -> dict:
     if not _tunnel_ready():
         return {"ok": False, "error": _tunnel_error(), "path": p}
     tmp = p + ".trs_new"
-    up = rsk.ssh_raw("cat > " + rsk.shq(tmp), timeout=30, input_bytes=data)
+    up = _ssh_raw("cat > " + rsk.shq(tmp), timeout=30, input_bytes=data)
     if up["rc"] != 0:
         msg = (up["stderr"] or up["stdout"] or b"").decode("utf-8", "replace").strip()
         return {"ok": False, "error": "上传新内容失败：" + (msg[:200] or "ssh 返回非零")}
@@ -672,12 +754,12 @@ def save_file(path: str, content: str) -> dict:
         "if [ -f {p} ]; then cp -a {p} {bak} 2>/dev/null; fi; "
         "cat {tmp} > {p} && rm -f {tmp} && echo __OK__"
     ).format(p=rsk.shq(p), bak=rsk.shq(p + ".bak"), tmp=rsk.shq(tmp))
-    res = rsk.run_ssh(cmd, timeout=30)
+    res = _run_ssh(cmd, timeout=30)
     if res["rc"] == 0 and "__OK__" in res["stdout"]:
         return {"ok": True, "path": p, "backup": p + ".bak", "size": len(data),
                 "message": "已保存（原文件备份为 .bak）"}
     try:
-        rsk.run_ssh("rm -f " + rsk.shq(tmp), timeout=10)
+        _run_ssh("rm -f " + rsk.shq(tmp), timeout=10)
     except Exception:  # noqa: BLE001
         pass
     msg = (res["output"] or "").strip()[:200]
@@ -695,7 +777,7 @@ def restore_bak(path: str) -> dict:
     cmd = (
         "if [ -f {bak} ]; then cat {bak} > {p} && echo __OK__; else echo __NOBAK__; fi"
     ).format(p=rsk.shq(p), bak=bak)
-    res = rsk.run_ssh(cmd, timeout=30)
+    res = _run_ssh(cmd, timeout=30)
     if "__OK__" in res["stdout"]:
         return {"ok": True, "path": p, "message": "已从 .bak 还原"}
     return {"ok": False, "error": "没有 .bak 备份", "message": "没有 .bak 备份", "path": p}
@@ -722,7 +804,7 @@ def upload_file(dir_path: str, filename: str, content_b64: str) -> dict:
         return {"ok": False, "error": _tunnel_error()}
     remote = posixpath.join(d, name)
     tmp = remote + ".trs_new"
-    up = rsk.ssh_raw("cat > " + rsk.shq(tmp), timeout=60, input_bytes=data)
+    up = _ssh_raw("cat > " + rsk.shq(tmp), timeout=60, input_bytes=data)
     if up["rc"] != 0:
         msg = (up["stderr"] or up["stdout"] or b"").decode("utf-8", "replace").strip()
         return {"ok": False, "error": "上传失败：" + (msg[:200] or "ssh 返回非零")}
@@ -730,12 +812,12 @@ def upload_file(dir_path: str, filename: str, content_b64: str) -> dict:
         "if [ -f {r} ]; then cp -a {r} {bak} 2>/dev/null; fi; "
         "mv -f {t} {r} && echo __OK__"
     ).format(r=rsk.shq(remote), bak=rsk.shq(remote + ".bak"), t=rsk.shq(tmp))
-    res = rsk.run_ssh(cmd, timeout=30)
+    res = _run_ssh(cmd, timeout=30)
     if res["rc"] == 0 and "__OK__" in res["stdout"]:
         return {"ok": True, "path": remote, "name": name, "size": len(data),
                 "message": f"已上传 {name}（{_human_size(len(data))}）"}
     try:
-        rsk.run_ssh("rm -f " + rsk.shq(tmp), timeout=10)
+        _run_ssh("rm -f " + rsk.shq(tmp), timeout=10)
     except Exception:  # noqa: BLE001
         pass
     return {"ok": False, "error": "上传失败：" + ((res["output"] or "").strip()[:200] or "未知错误")}
@@ -753,7 +835,7 @@ def download_file(path: str, max_bytes: int = MAX_TRANSFER_BYTES) -> dict:
         return {"ok": False, "error": f"导出失败：{err}"}
     if size > max_bytes:
         return {"ok": False, "error": f"文件过大（{_human_size(size)}，下载上限 {_human_size(max_bytes)}）"}
-    raw = rsk.ssh_raw("cat " + rsk.shq(p), timeout=90)
+    raw = _ssh_raw("cat " + rsk.shq(p), timeout=90)
     if raw["rc"] != 0:
         msg = (raw["stderr"] or raw["stdout"] or b"").decode("utf-8", "replace").strip()
         return {"ok": False, "error": "导出失败：" + (msg[:200] or "ssh 返回非零")}
@@ -1146,7 +1228,7 @@ def _unroot_upload(script: bytes) -> str:
     b64 = base64.b64encode(script).decode("ascii")
     cmd = ("printf '%%s' %s | base64 -d > %s && chmod 700 %s && echo UP_OK"
            % (rsk.shq(b64), UNROOT_REMOTE, UNROOT_REMOTE))
-    raw = rsk.ssh_raw(cmd, timeout=40)
+    raw = _ssh_raw(cmd, timeout=40)
     out = (raw.get("stdout") or b"").decode("utf-8", "replace")
     err = (raw.get("stderr") or b"").decode("utf-8", "replace")
     if raw.get("rc") != 0 or "UP_OK" not in out:
@@ -1161,7 +1243,7 @@ def unroot_car(apply: bool = False, keep_tailscale: bool = False) -> dict:
     最后才停 Root 通道进程；所以下发请求会先拿到 STARTED，隧道随后断开是预期行为。
     日志在 /tmp/tesla-unroot.log（/tmp 在重启后自动清空）。
     """
-    if not rsk.tunnel_up():
+    if not _remote_up():
         return {"ok": False, "error": "车机隧道未连通：请先在「① U 盘 / SSH 通道」建立 Root SSH 隧道"}
     try:
         script = _unroot_script_bytes()
@@ -1171,14 +1253,14 @@ def unroot_car(apply: bool = False, keep_tailscale: bool = False) -> dict:
     if err:
         return {"ok": False, "error": "下发清理脚本失败：" + err}
     if not apply:
-        res = rsk.run_ssh("sh %s 2>&1" % UNROOT_REMOTE, timeout=120)
+        res = _run_ssh("sh %s 2>&1" % UNROOT_REMOTE, timeout=120)
         output = res.get("output") or ((res.get("stdout") or "") + (res.get("stderr") or ""))
         return {"ok": res.get("rc") == 0, "mode": "dry-run", "rc": res.get("rc"),
                 "output": output[-MAX_OUTPUT_CHARS:],
                 "error": "" if res.get("rc") == 0 else ("只读检查执行失败：" + (res.get("stderr") or res.get("error") or "无输出")[-300:])}
     flags = "--apply" + (" --keep-tailscale" if keep_tailscale else "")
     cmd = ("setsid sh %s %s > %s 2>&1 </dev/null & echo UNROOT_STARTED" % (UNROOT_REMOTE, flags, UNROOT_LOG))
-    res = rsk.run_ssh(cmd, timeout=30)
+    res = _run_ssh(cmd, timeout=30)
     out = res.get("stdout") or ""
     if not res.get("ok") or "UNROOT_STARTED" not in out:
         return {"ok": False, "error": "清理脚本启动失败："

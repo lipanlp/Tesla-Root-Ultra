@@ -9,6 +9,7 @@
 - 补丁引擎不直接持有 SSH 私钥或端口：`patches/transport.py` 提供 `Target` 与 `Transport`。
 - 默认 `tunnel`：`root@127.0.0.1:2200`，私钥在调用时从 `rootssh_kit.key_paths()["tesla"]` 读取（`rootssh_runtime/keys/id_tesla`，首次生成，0600），走「车机 Root SSH」页建立的反向隧道。该模式下 host / port / key / user 固定，**不接受**外部覆盖。
 - 可选 `tailscale`：`root@<host>:22`（默认 `tesla-mcu`），使用系统默认密钥（或 `--key` 指定的私钥），`StrictHostKeyChecking=accept-new`，known_hosts 写到 `rootssh_runtime/known_hosts_patch`。host 只允许 `[A-Za-z0-9._-]`，端口 1–65535，用户名 `[a-z_][a-z0-9_-]*`。
+  · 特例：port=**2222**（工具部署在车机上的 `sshd_tesla`）且未显式给 key 时，自动使用 `rootssh_runtime/keys/id_tesla` —— 走 Tailscale userspace 转发的 `尾网IP:2222`，不需要 tailnet 的 SSH ACL；`port:22` 才是 Tailscale 自带 SSH（要在 Access controls 里允许 ssh root）。v1.1.6 起同一「执行通道」也适用于 ② 配置开关 / ③ 自定义命令 / ④ 文件管理 / ⑤ AI 帮改 / 清理（`rootssh_ops.ops_transport()`）——UI 在⑥页顶部切换，②~⑤ 的 `rsApi()` 自动带 `transport` 字段。
 - 运行数据目录：源码运行时默认 `<仓库>/rootssh_runtime/`（`keys/id_tesla` 等），冻结包或设置了 `TESLA_ROOT_DATA` 时为 `<data_root>/rootssh_runtime/`（见 `runtime_paths.py`）；`ROOTSSH_RUNTIME` 仍可单独覆盖。
 - 活动传输放在 `ContextVar` 里（`tr.using(transport)`）。API 每次请求构造 `Target` 传入；模块嵌套调用（`apply` → `apply_gui`）不传时沿用外层。测试用实现 `run / run_ok / check` 的替身即可。
 - 每个子模块的命令行入口：`python3 -m patches.mcu_sentry ...`、`python3 -m patches.lib_groups ...`、`python3 -m patches.sr_enhance ...`、`python3 -m patches.qtcar_locator ...`；公共参数 `--transport tunnel|tailscale --host HOST --port PORT --key PATH`。

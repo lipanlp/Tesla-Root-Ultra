@@ -54,7 +54,7 @@ def build_state() -> dict:
         "ok": True,
         "app": {
             "name": "Tesla Root Suite",
-            "version": "1.1.5",
+            "version": "1.1.6",
             "repo": "",
         },
         "platform": platform.system().lower(),
@@ -613,6 +613,42 @@ def api_rootssh_install_deps(body: dict):
     return (200 if res.get("ok") else 500), res
 
 
+# --------------------------------------------------------------------------- #
+# ②~⑤ / 清理 的可选执行通道（body.transport：缺省/ tunnel = 本地反向 SSH 隧道；
+# tailscale = 经 Tailscale 主机。⑥ 补丁页一直有独立的同名字段，语义一致。）
+# --------------------------------------------------------------------------- #
+def _ops_target(body: dict):
+    spec = (body or {}).get("transport")
+    if spec is None:
+        return None
+    if isinstance(spec, str):
+        spec = {"mode": spec}
+    if not isinstance(spec, dict):
+        raise patch_transport.TransportError("transport 必须是对象（{mode, host, port}）")
+    mode = str(spec.get("mode") or "tunnel").strip().lower()
+    if mode == "tunnel":
+        return None
+    return patch_transport.resolve_target(spec)
+
+
+def _ops_call(body: dict, fn):
+    """在请求指定的执行通道上下文里调用 fn()；transport 非法 → 400。"""
+    try:
+        target = _ops_target(body)
+    except patch_transport.TransportError as exc:
+        return 400, {"ok": False, "error": str(exc)}
+    with rso.ops_transport(target):
+        return fn()
+
+
+def _wrap_ops_endpoint(fn):
+    def wrapped(body: dict):
+        return _ops_call(body, lambda: fn(body))
+    wrapped.__name__ = fn.__name__
+    wrapped.__doc__ = fn.__doc__
+    return wrapped
+
+
 def api_rootssh_config_dump(body: dict):
     try:
         data = rso.dump_config()
@@ -1003,6 +1039,17 @@ def api_rootssh_install_patch_deps(body: dict):
     return (200 if res.get("ok") else 500), res
 
 
+# ②~⑤（配置开关 / 自定义命令 / 文件管理 / AI 帮改）与「清理车机」：
+# 这些处理函数统一包一层执行通道上下文——body 里带 transport 就经 Tailscale，否则默认本地隧道。
+for _ops_name in ("config_dump", "config_write", "config_restore", "config_restore_all", "config_export",
+                  "config_probe", "exec", "exec_stop", "files_list", "files_read", "files_save",
+                  "files_restore", "files_upload", "files_download", "ai_config", "ai_test",
+                  "ai_match", "ai_write", "unroot"):
+    _fn_name = "api_rootssh_" + _ops_name
+    if _fn_name in globals():
+        globals()[_fn_name] = _wrap_ops_endpoint(globals()[_fn_name])
+
+
 ROUTES = {
     "/api/preview": api_preview,
     "/api/write": api_write,
@@ -1012,6 +1059,7 @@ ROUTES = {
     "/api/tailscale/bundle": api_tailscale_bundle,
     "/api/tailscale/reveal": api_tailscale_reveal,
     "/api/rootssh/nics": api_rootssh_nics,
+    "/api/rootssh/config": api_rootssh_config_dump,
     "/api/rootssh/start": api_rootssh_start,
     "/api/rootssh/stop": api_rootssh_stop,
     "/api/rootssh/make-usb": api_rootssh_make_usb,
@@ -1138,7 +1186,16 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/rootssh/status":
                 self._json(200, {"ok": True, **rootssh_state()})
             elif path == "/api/rootssh/config":
-                code, obj = api_rootssh_config_dump({})
+                query = parse_qs(urlparse(self.path).query)
+                body: dict = {}
+                if query.get("transport"):
+                    spec = {"mode": query["transport"][0]}
+                    if query.get("host"):
+                        spec["host"] = query["host"][0]
+                    if query.get("port"):
+                        spec["port"] = query["port"][0]
+                    body["transport"] = spec
+                code, obj = api_rootssh_config_dump(body)
                 self._json(code, obj)
             elif path == "/api/rootssh/exec/status":
                 query = parse_qs(urlparse(self.path).query)
