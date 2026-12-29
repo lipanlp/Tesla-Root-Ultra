@@ -286,6 +286,9 @@ class TemplateSnapshotTests(unittest.TestCase):
         self.assertNotIn('restore_file "$R/home/tesla/fixip.sh"', unroot_text)
         self.assertIn(".absent", text)
         self.assertIn(": > \"$BK/.captured\"", text)
+        # 车机 rootfs 只读、无开机自启机制：重触发时顺便拉起已安装的 Tailscale kit
+        self.assertIn("start-tailscaled.sh", text)
+        self.assertIn("/var/lib/tailscale-kit", text)
 
     def test_render_keeps_snapshot_block(self):
         import rootssh_kit as rsk

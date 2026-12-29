@@ -231,9 +231,21 @@ detect_arch() {
 	esac
 }
 
+ensure_bin_exec() {
+	# 真车 /var、/home 是 noexec 挂载：直接执行 $INSTALL_DIR/bin 里的二进制会 Permission denied。
+	# 做法：把 bin 目录自 bind 挂一次并 remount,bind,exec（与补丁引擎覆盖 /usr 库的手法相同）。
+	# 正常可执行的文件此函数什么都不做；挂载已存在时再执行 version 仍能成功，不会叠加挂载层。
+	_d="$INSTALL_DIR/bin"
+	[ -x "$_d/tailscale" ] || return 0
+	"$_d/tailscale" version >/dev/null 2>&1 && return 0
+	mount --bind "$_d" "$_d" 2>/dev/null || true
+	mount -o remount,bind,exec,nosuid,nodev "$_d" 2>/dev/null || true
+}
+
 install_binaries() {
 	mkdir -p "$INSTALL_DIR/bin" "$INSTALL_DIR/tmp" "$INSTALL_DIR/state" "$INSTALL_DIR/run" "$INSTALL_DIR/log" 2>/dev/null \
 		|| die "无法创建安装目录结构：$INSTALL_DIR"
+	ensure_bin_exec
 
 	if [ "$FORCE" != "1" ] && [ -x "$INSTALL_DIR/bin/tailscale" ] && [ -x "$INSTALL_DIR/bin/tailscaled" ]; then
 		_existing=$("$INSTALL_DIR/bin/tailscale" version 2>/dev/null | head -n 1 | tr -d '\r')
@@ -324,6 +336,11 @@ write_runtime_scripts() {
 	cat > "$_bin/ts" <<'TSEOF'
 #!/bin/sh
 DIR=$(CDPATH= cd -P "$(dirname "$0")/.." && pwd)
+# 真车 /var、/home 是 noexec：重启后自 bind 挂载会消失，这里在执行前自检并重新挂成 exec
+if ! "$DIR/bin/tailscale" version >/dev/null 2>&1; then
+	mount --bind "$DIR/bin" "$DIR/bin" 2>/dev/null || true
+	mount -o remount,bind,exec,nosuid,nodev "$DIR/bin" 2>/dev/null || true
+fi
 exec "$DIR/bin/tailscale" --socket="$DIR/run/tailscaled.sock" "$@"
 TSEOF
 
@@ -338,6 +355,11 @@ PIDF="$DIR/run/tailscaled.pid"
 STATE="$DIR/state/tailscaled.state"
 LOG="$DIR/log/tailscaled.log"
 mkdir -p "$DIR/run" "$DIR/state" "$DIR/log" 2>/dev/null
+# 真车 /var、/home 是 noexec：开机自启时（重启后 bind 挂载已消失）先确保 bin 目录以 exec 重新挂上
+if ! "$DIR/bin/tailscale" version >/dev/null 2>&1; then
+	mount --bind "$DIR/bin" "$DIR/bin" 2>/dev/null || true
+	mount -o remount,bind,exec,nosuid,nodev "$DIR/bin" 2>/dev/null || true
+fi
 
 FOREGROUND=0
 [ "${1:-}" = "--foreground" ] && FOREGROUND=1

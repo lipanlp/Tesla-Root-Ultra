@@ -177,6 +177,7 @@ python3 -m unittest discover -s tests -v
 
 ## 变更记录
 
+- **1.1.5**：Tailscale kit 适配真车 —— ① 真车 `/var`、`/home` 是 `noexec` 挂载，新增 `ensure_bin_exec`，并让生成的 `ts` 包装器与 `start-tailscaled.sh` 在执行前自检：不能执行时把 `$INSTALL_DIR/bin` 自 bind-mount 并 `remount,bind,exec`（重启后脚本自动重挂）；② 该车 rootfs 只读、用 runit，没有 systemd / 可写 rc.local / cron / local.d，kit 装不了开机自启（安装输出 `开机自启 : none`）；`fixip.sh` 末尾现在会在检测到已安装的 Tailscale kit 时顺带拉起 `tailscaled`（重新插拔 U 盘重建 Root 通道时，Tailscale 一起恢复）。
 - **1.1.4**：修「② 车机配置开关」在真实车机上的回读误报 —— 车机 `ldvs` 输出是 `Name,Value` CSV（值里可再含逗号/等号），原 `parse_ldvs` 只按 `=` 切分，导致 `read_live()` 拿不到值、`sdv` 写入成功后回读为空被误报「写入失败」，初读值也存成了无效条目；现在 CSV 与 `key=value` 两种格式都支持（以行内最先出现的 `,` 或 `=` 为分隔符，跳过 `Name,Value` 表头）。
 - **1.1.3**：修两个实车使用中暴露的问题 —— ① 补丁组「读取现状」在共享副本还没生成时（drivemodes / summon / fsd 首次启用前）只读 `/var/car-menu` 副本，被误判成「字节不符（unknown）」→ 现在副本缺失时回落到 `/usr` 原件只读核对（preflight 不变）；② `service_start()` 原来每次启动服务都轮换 `id_rev`，导致「停止后台服务 → 只启动 SSH 通道」或重启本工具后，车机上已在跑的 revwatch 认证一直失败 → 现在只有「一键制作 U 盘」（`fresh_keys=True`）才轮换；另修 `find_port()` 未设 `SO_REUSEADDR` 导致刚退出旧进程后端口被误判占用而顺延的问题。
 - **1.1.2**：给「后路」补齐工具与文档 —— `fixip.sh` 首次运行先把会被覆盖的 6 个文件快照到 `/home/tesla/.tesla-root-backup/`；补丁 A 区在写 sdv 开关前把原值记进 `/var/car-menu/.sdv_originals`，回滚/清理按记录还原；新增车机侧 `rootssh/unroot.sh`（默认 dry-run，`--apply` 才动手：停服务 → 逐层卸载 → 还原 sdv → 删补丁残留 → 还原 xpin → 卸载 Tailscale → 还原本工具覆盖的 ssh 文件/通道 → 重启服务）、`POST /api/rootssh/unroot` 与「① 通道 → 还原与清理（后路）」卡片；新增 [docs/restore-and-ota.md](docs/restore-and-ota.md)（还原边界、逐项清单、自检、OTA 前流程、风险）。

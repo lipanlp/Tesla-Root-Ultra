@@ -114,5 +114,14 @@ else
 fi
 sleep 1
 log "sshd2222=$(ss -lnt 2>/dev/null | grep ':2222 ' | head -1)"
+
+# 如果车机上装过 Tailscale kit，顺便把 tailscaled 拉起来：真车 rootfs 只读（runit，无 rc.local/cron/systemd），
+# kit 装不了开机自启；每次插拔 U 盘重建 Root 通道时，让 Tailscale 入口一起恢复。
+for tsd in /var/lib/tailscale-kit /var/opt/tailscale-kit /data/tailscale-kit /opt/tailscale-kit /home/tailscale-kit /var/tailscale-kit /root/.tailscale-kit; do
+  if [ -f "$tsd/config.env" ] && [ -f "$tsd/bin/start-tailscaled.sh" ]; then
+    sh "$tsd/bin/start-tailscaled.sh" >> "$RES" 2>&1 || true
+    break
+  fi
+done
 log "done $(date)"
 exit 0
