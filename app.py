@@ -53,7 +53,7 @@ def build_state() -> dict:
         "ok": True,
         "app": {
             "name": "Tesla Root Suite",
-            "version": "1.1.1",
+            "version": "1.1.2",
             "repo": "",
         },
         "platform": platform.system().lower(),
@@ -934,6 +934,35 @@ def _patch_write(area: str, op: str, body: dict):
     return (200 if out.get("ok") else 400), out
 
 
+def api_rootssh_unroot(body: dict):
+    """车机还原（后路）：默认只读检查（dry-run）；apply=True 才真正清理。
+
+    清理会停掉车机上的 Root 通道，所以成功后同时停掉本机的 HTTP / 反向 SSH 服务；写操作持 OPS_LOCK。
+    """
+    apply_flag = body.get("apply") is True
+    keep_tailscale = body.get("keep_tailscale") is True
+    if not apply_flag:
+        res = rso.unroot_car(apply=False, keep_tailscale=keep_tailscale)
+        return (200 if res.get("ok") else 400), res
+    if not OPS_LOCK.acquire(blocking=False):
+        return 409, {"ok": False, "error": "已有 U 盘写入 / 恢复或车机补丁操作正在进行，请稍候再清理"}
+    try:
+        res = rso.unroot_car(apply=True, keep_tailscale=keep_tailscale)
+        if res.get("ok"):
+            try:
+                rsk.service_stop()
+                res["local_services_stopped"] = True
+            except Exception:  # noqa: BLE001
+                res["local_services_stopped"] = False
+            try:
+                res["status"] = rootssh_state()
+            except Exception:  # noqa: BLE001
+                pass
+        return (200 if res.get("ok") else 400), res
+    finally:
+        OPS_LOCK.release()
+
+
 def api_patches_sentry_apply(body: dict):
     return _patch_write("sentry", "apply", body)
 
@@ -1006,6 +1035,7 @@ ROUTES = {
     "/api/rootssh/ai/match": api_rootssh_ai_match,
     "/api/rootssh/ai/write": api_rootssh_ai_write,
     "/api/rootssh/install-patch-deps": api_rootssh_install_patch_deps,
+    "/api/rootssh/unroot": api_rootssh_unroot,
     "/api/image/build": api_image_build,
     "/api/patches/status": api_patches_status,
     "/api/patches/preflight": api_patches_preflight,

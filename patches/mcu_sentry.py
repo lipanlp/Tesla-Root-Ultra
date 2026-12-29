@@ -75,6 +75,39 @@ HL_ORIG = "/tmp/hl_run.orig"
 HL_PATCHED = "/tmp/hl_run.patched"
 CAM_DV = "GUI_mobileCameraAccessEnabled"
 
+# 后路：sdv 开关的原值记录（车机上持久，卸载补丁/清理前用它精确还原；没记录按 false，兼容旧版）
+SDV_ORIG = "/var/car-menu/.sdv_originals"
+SDV_SENTRY_KEYS = ("FEATURE_CamViewerServiceEnabled", "GUI_CamViewerServiceEnabled")
+
+
+def _shq(value):
+    return "'" + str(value).replace("'", "'\\''") + "'"
+
+
+def _snap_sdv_cmd(keys, path=SDV_ORIG):
+    """首次启用前把每个键的当前值记进 path（只在对应键还没有记录时写一行 true/false/unknown）。
+
+    用 lv 读取（与 _revert 里的回读方式一致）；unknown 在还原时按 false 处理（等同旧版回滚行为）。
+    """
+    keys_s = " ".join(str(k) for k in keys)
+    q = _shq(path)
+    return ('mkdir -p "$(dirname %s)"; F=%s; for K in %s; do '
+            'grep -q "^$K=" "$F" 2>/dev/null || { V=$(lv "$K" 2>/dev/null); '
+            'case "$V" in *true*) V=true;; *false*) V=false;; *) V=unknown;; esac; '
+            'echo "$K=$V" >> "$F" 2>/dev/null; }; done; echo sdv_snap_ok' % (q, q, keys_s))
+
+
+def _restore_sdv_cmd(keys, path=SDV_ORIG):
+    """把 path 里记录的原值写回（没有记录 / unknown → false）。"""
+    q = _shq(path)
+    parts = ["F=%s" % q]
+    for k in keys:
+        parts.append('V=$(grep "^%s=" "$F" 2>/dev/null | tail -1 | cut -d= -f2); '
+                     'case "$V" in true|false) ;; *) V=false;; esac; '
+                     'sdv %s "$V" 2>/dev/null || true' % (k, k))
+    parts.append("echo sdv_restore_ok")
+    return "; ".join(parts)
+
 
 def ssh(cmd, timeout=90):
     """在当前活动传输上执行命令，返回 (rc, stdout, stderr)。"""
@@ -720,7 +753,9 @@ def _apply_live(do_restart=True):
                           % (HERMES_SVC, HERMES_SVC, HERMES_SVC), timeout=60)
         steps.append({"step": "启动 hermes-livestream", "ok": ok, "detail": (o or e).strip()})
 
-    # 5) 打开摄像头的 DataValue（Debug 服务可能刚起，带重试）
+    # 5) 打开摄像头的 DataValue（Debug 服务可能刚起，带重试）；写前先记原值
+    ok_s, o_s, e_s = ssh_ok(_snap_sdv_cmd([CAM_DV]), timeout=30)
+    steps.append({"step": "记录 %s 原值（用于回滚）" % CAM_DV, "ok": ok_s, "detail": (o_s or e_s).strip()[-80:]})
     cmd = ("i=0; ok=0; while [ $i -lt 10 ]; do "
            "sdv %s true >/dev/null 2>&1; sleep 1; "
            "v=$(lv %s 2>/dev/null); case \"$v\" in *true*) ok=1; break;; esac; "
@@ -741,8 +776,8 @@ def _revert_live():
         steps.append({"step": "卸载 hermes-livestream run", "ok": uok, "detail": udet})
     ok, o, e = ssh_ok("rm -f %s %s; echo cleaned" % (HL_PATCHED, HL_ORIG), timeout=30)
     steps.append({"step": "清理 hermes-livestream 副本", "ok": ok, "detail": (o or e).strip()})
-    ok, o, e = ssh_ok("sdv %s false; echo done" % CAM_DV, timeout=30)
-    steps.append({"step": "关闭 %s" % CAM_DV, "ok": ok, "detail": (o or e).strip()})
+    ok, o, e = ssh_ok(_restore_sdv_cmd([CAM_DV]), timeout=30)
+    steps.append({"step": "还原 %s 原值" % CAM_DV, "ok": ok, "detail": (o or e).strip()[-80:]})
     return steps
 
 
@@ -925,10 +960,10 @@ def _apply(patches=None, do_restart=True):
     steps.append({"step": "创建远程录像标志文件", "ok": ok and "created" in o,
                   "detail": (o or e).strip()})
 
-    # 8) 持久开关
-    ok, o, e = ssh_ok("sdv FEATURE_CamViewerServiceEnabled true; "
+    # 8) 持久开关（写前先记录原值，回滚/清理时精确还原）
+    ok, o, e = ssh_ok(_snap_sdv_cmd(SDV_SENTRY_KEYS) + "; sdv FEATURE_CamViewerServiceEnabled true; "
                       "sdv GUI_CamViewerServiceEnabled true; echo sdv_ok", timeout=40)
-    steps.append({"step": "持久开关（sdv）", "ok": ok, "detail": (o or e).strip()[-300:]})
+    steps.append({"step": "持久开关（sdv，已记录原值）", "ok": ok, "detail": (o or e).strip()[-300:]})
 
     # 9) 实时画面（Live Camera）：hermes-livestream 去 factory 门控 + GUI_mobileCameraAccessEnabled
     lsteps, lok = apply_live(do_restart=do_restart)
@@ -969,8 +1004,7 @@ def _revert():
         ("恢复 xpin", "echo 1 > %s; cat %s" % (XPIN, XPIN)),
         ("重启用原版", "sv start %s 2>/dev/null || sv restart %s 2>/dev/null; sleep 6; "
                    "sv status %s 2>/dev/null | head -1" % (SVC, SVC, SVC)),
-        ("还原配置开关", "sdv FEATURE_CamViewerServiceEnabled false; "
-                    "sdv GUI_CamViewerServiceEnabled false; echo done"),
+        ("还原配置开关（原值）", _restore_sdv_cmd(SDV_SENTRY_KEYS)),
     ]
     for name, c in cmds:
         ok, o, e = ssh_ok(c, timeout=60)

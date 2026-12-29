@@ -1109,3 +1109,71 @@ def ai_write(body) -> dict:
         "ok": True, "total": len(plan), "success": ok_n, "failed": bad_n, "results": results,
         "message": f"写入完成：成功 {ok_n}，失败 {bad_n}",
     }
+
+
+# --------------------------------------------------------------------------- #
+# 「后路」：把车机还原到 Root 之前（rootssh/unroot.sh 下发到车机 /tmp 执行）
+# --------------------------------------------------------------------------- #
+UNROOT_REMOTE = "/tmp/.tesla-unroot.sh"
+UNROOT_LOG = "/tmp/tesla-unroot.log"
+
+
+def _unroot_script_bytes() -> bytes:
+    path = rsk.ASSET_DIR / "unroot.sh"
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise OpsError(f"缺少车机清理脚本：{path}（{exc}）") from exc
+    if len(data) < 100 or not data.lstrip().startswith(b"#!/bin/sh"):
+        raise OpsError("车机清理脚本内容异常（不是 shell 脚本）")
+    return data
+
+
+def _unroot_upload(script: bytes) -> str:
+    """把清理脚本 base64 写到车机 /tmp（0700）；成功返回空串，失败返回错误文本。"""
+    b64 = base64.b64encode(script).decode("ascii")
+    cmd = ("printf '%%s' %s | base64 -d > %s && chmod 700 %s && echo UP_OK"
+           % (rsk.shq(b64), UNROOT_REMOTE, UNROOT_REMOTE))
+    raw = rsk.ssh_raw(cmd, timeout=40)
+    out = (raw.get("stdout") or b"").decode("utf-8", "replace")
+    err = (raw.get("stderr") or b"").decode("utf-8", "replace")
+    if raw.get("rc") != 0 or "UP_OK" not in out:
+        return (err.strip() or out.strip() or raw.get("error") or "上传清理脚本失败")[-300:]
+    return ""
+
+
+def unroot_car(apply: bool = False, keep_tailscale: bool = False) -> dict:
+    """只读检查（apply=False）或下发清理脚本（apply=True），把车机还原到 Root 前。
+
+    apply=True 用 setsid 让脚本脱离当前 SSH 会话：脚本先清理补丁 / 还原 sdv / 卸载 Tailscale，
+    最后才停 Root 通道进程；所以下发请求会先拿到 STARTED，隧道随后断开是预期行为。
+    日志在 /tmp/tesla-unroot.log（/tmp 在重启后自动清空）。
+    """
+    if not rsk.tunnel_up():
+        return {"ok": False, "error": "车机隧道未连通：请先在「① U 盘 / SSH 通道」建立 Root SSH 隧道"}
+    try:
+        script = _unroot_script_bytes()
+    except OpsError as exc:
+        return {"ok": False, "error": str(exc)}
+    err = _unroot_upload(script)
+    if err:
+        return {"ok": False, "error": "下发清理脚本失败：" + err}
+    if not apply:
+        res = rsk.run_ssh("sh %s 2>&1" % UNROOT_REMOTE, timeout=120)
+        output = res.get("output") or ((res.get("stdout") or "") + (res.get("stderr") or ""))
+        return {"ok": res.get("rc") == 0, "mode": "dry-run", "rc": res.get("rc"),
+                "output": output[-MAX_OUTPUT_CHARS:],
+                "error": "" if res.get("rc") == 0 else ("只读检查执行失败：" + (res.get("stderr") or res.get("error") or "无输出")[-300:])}
+    flags = "--apply" + (" --keep-tailscale" if keep_tailscale else "")
+    cmd = ("setsid sh %s %s > %s 2>&1 </dev/null & echo UNROOT_STARTED" % (UNROOT_REMOTE, flags, UNROOT_LOG))
+    res = rsk.run_ssh(cmd, timeout=30)
+    out = res.get("stdout") or ""
+    if not res.get("ok") or "UNROOT_STARTED" not in out:
+        return {"ok": False, "error": "清理脚本启动失败："
+                + ((res.get("stderr") or out or res.get("error") or "").strip()[-300:] or "无输出")}
+    return {
+        "ok": True, "started": True, "mode": "apply", "keep_tailscale": bool(keep_tailscale),
+        "log": UNROOT_LOG,
+        "message": "已下发车机清理并还原（%s）。脚本会在车机上以独立会话继续执行，本机隧道将断开；"
+                   "约 10–30 秒后重启车机（reboot）完成收尾。" % ("保留 Tailscale" if keep_tailscale else "含卸载 Tailscale"),
+    }

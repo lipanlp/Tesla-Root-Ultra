@@ -6,6 +6,7 @@
 - **车机 Tailscale 入口**：车机 root 之后，生成安装命令、打包离线安装包、给出三种安装方式。
 - **车机 Root SSH**：一键制作触发 U 盘并启动 HTTP / 反向 SSH 通道；隧道连通后提供 **① 通道 · ② 车机配置开关（320 项候选）· ③ 自定义命令 · ④ 文件管理 · ⑤ AI 帮改 · ⑥ 车机补丁**。
 - **⑥ 车机补丁引擎**：A 哨兵回放与实时画面、B 七组库补丁（vent / theater / drivemodes / otahide / summon / fsd / noelon）、C SR 显示增强与路口鸟瞰。所有写操作都经由统一传输层（默认动态密钥隧道，可切 Tailscale 主机），启用前强制只读探针，不匹配直接阻断。
+- **后路（还原与清理）**：「① U 盘 / SSH 通道」第 4 张卡片可先只读检查、再一键清理车机并还原到 Root 前——按首次 root 时的快照还原或删除被覆盖的 ssh 文件、卸掉补丁挂载与残留、按 `.sdv_originals` 还原配置原值、移除 Root 通道与（可选的）Tailscale 自启项，最后恢复 U 盘原扇区并 `reboot`。流程、自检清单与 OTA 升级前步骤见 [docs/restore-and-ota.md](docs/restore-and-ota.md)。
 
 > 请仅对**自有或获明确授权**的车辆与设备操作，并遵守所在地区法律法规。该 U 盘触发路径在 `2026.38.5.13` 已修复；工具只在隔离虚拟机（原厂 `2026.26.6.5` 用户空间）中验证过固定标记命令以 UID 0 执行，**不代表某版本以下的所有实车都能直接获得 root**，请以实车固件规则核对为准。
 
@@ -87,11 +88,11 @@ tesla-root-suite/
 │   ├── lib_groups.py      # B 区：七组库补丁（共享副本 + 引用计数回滚）+ preflight
 │   └── sr_enhance.py      # C 区：SR 显示增强 + 路口鸟瞰（车机原地构建）+ 车道平滑数据
 ├── car/                   # Tailscale 车机部署脚本包
-├── rootssh/               # catalog.tsv（320 项候选表）、fixip.template.sh（ListenAddress 127.0.0.1）、README.md
+├── rootssh/               # catalog.tsv（320 项候选表）、fixip.template.sh（首运快照 + ListenAddress 127.0.0.1）、unroot.sh（车机侧还原/清理脚本）、README.md
 ├── ui/index.html          # 单文件前端（内联 CSS/JS，无外部依赖）
-├── docs/                  # 逆向分析归档 + patches-guide.md + screenshots/
+├── docs/                  # 逆向分析归档 + patches-guide.md + restore-and-ota.md + screenshots/
 ├── packaging/             # PyInstaller 统一打包说明与 spec 骨架（可选）
-└── tests/                 # 单元测试（含 test_patches.py，共 240 项；1 项在缺少 asyncssh 时跳过）
+└── tests/                 # 单元测试（含 test_patches.py、test_unroot.py，共 257 项；1 项在缺少 asyncssh 时跳过）
 ```
 
 ## 一、U 盘 Root 写入
@@ -176,6 +177,7 @@ python3 -m unittest discover -s tests -v
 
 ## 变更记录
 
+- **1.1.2**：给「后路」补齐工具与文档 —— `fixip.sh` 首次运行先把会被覆盖的 6 个文件快照到 `/home/tesla/.tesla-root-backup/`；补丁 A 区在写 sdv 开关前把原值记进 `/var/car-menu/.sdv_originals`，回滚/清理按记录还原；新增车机侧 `rootssh/unroot.sh`（默认 dry-run，`--apply` 才动手：停服务 → 逐层卸载 → 还原 sdv → 删补丁残留 → 还原 xpin → 卸载 Tailscale → 还原本工具覆盖的 ssh 文件/通道 → 重启服务）、`POST /api/rootssh/unroot` 与「① 通道 → 还原与清理（后路）」卡片；新增 [docs/restore-and-ota.md](docs/restore-and-ota.md)（还原边界、逐项清单、自检、OTA 前流程、风险）。
 - **1.1.1**：修复审查发现的 4 个实车/真盘必现问题 —— B 区 preflight 的 `FS` 输出协议（var 必须在第 2 列，否则 6 组全部被误报文件缺失）、A 区 `locate()` 引用已删除脚本与未定义 `ROOT`、A 区 CLI 缺少 `emit()`、helper 在 4Kn 设备上按 512 字节读 MBR（EINVAL / WinError 87）、Windows 4Kn 几何返回的单位（应为 512 字节单位）。补齐对应回归测试（含把探针命令交给真实 `sh` 执行的用例、给 helper 套「只允许整块 I/O」守卫的 4Kn 用例）；测试不再向仓库根写 `rootssh_runtime/`；新增 `runtime_paths.py` 拆分只读资源与可写数据目录。
 
 ## 已知限制

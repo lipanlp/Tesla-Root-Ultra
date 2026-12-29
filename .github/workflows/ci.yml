@@ -48,6 +48,6 @@ jobs:
       - name: Shell script syntax check
         if: matrix.os == 'ubuntu-latest'
         run: |
-          for f in car/install.sh car/prepare-command.sh car/offline-bundle.sh rootssh/fixip.template.sh; do sh -n "$f"; done
+          for f in car/install.sh car/prepare-command.sh car/offline-bundle.sh rootssh/fixip.template.sh rootssh/unroot.sh; do sh -n "$f"; done
           grep -q "ListenAddress 127.0.0.1" rootssh/fixip.template.sh
           bash -n "启动 Tesla Root Suite.command"

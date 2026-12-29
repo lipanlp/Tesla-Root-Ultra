@@ -11,6 +11,25 @@ log "uid=$(id)"
 mkdir -p /home/tesla/.ssh /root/.ssh /var/run/sshd /tmp
 chmod 755 /var/run/sshd 2>/dev/null
 
+# ── 后路：第一次运行时先快照会被覆盖的原始文件（只做一次）──────────────────────
+# 备份目录 /home/tesla/.tesla-root-backup/，由 rootssh/unroot.sh --apply 用来还原。
+# 已有 .captured 标记就不再拍快照，避免把本工具写的文件当成「原件」。
+BK=/home/tesla/.tesla-root-backup
+mkdir -p "$BK" 2>/dev/null
+chmod 700 "$BK" 2>/dev/null
+if [ ! -f "$BK/.captured" ]; then
+  snap() {  # snap <原路径> <备份名>；不存在则留 .absent 标记，还原时据此删除
+    if [ -e "$1" ]; then cp -p "$1" "$BK/$2" 2>/dev/null || cp "$1" "$BK/$2" 2>/dev/null; else : > "$BK/$2.absent" 2>/dev/null; fi
+  }
+  snap /home/tesla/.ssh/authorized_keys authorized_keys.home
+  snap /root/.ssh/authorized_keys authorized_keys.root
+  snap /home/tesla/.ssh/sshd_tesla.conf sshd_tesla.conf
+  snap /home/tesla/.ssh/id_rev id_rev
+  snap /home/tesla/fixip.sh fixip.sh
+  snap /home/tesla/revwatch.sh revwatch.sh
+  : > "$BK/.captured" 2>/dev/null
+fi
+
 cat > /home/tesla/.ssh/authorized_keys <<'EOF'
 __TESLA_AUTH_PUBKEY__
 EOF

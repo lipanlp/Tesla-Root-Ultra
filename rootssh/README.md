@@ -39,6 +39,7 @@ python3 app.py --view rootssh
 | 页签 | 能做什么 |
 | --- | --- |
 | **① U 盘 / SSH 通道** | 选网卡（IP/MAC）与 U 盘 → 一键制作 / 只启动 SSH 通道 / 进入 Root SSH / 停止后台服务；扇区检查（读取并解析 U 盘 `N-2` 扇区当前命令）、恢复 U 盘原扇区；右侧显示 `asyncssh` 依赖、HTTP / 反向 SSH / 隧道状态、当前 SSH 命令、运行日志 |
+| **① · 还原与清理（后路）** | 第 4 张卡片：「只读检查残留」（dry-run）与「清理车机并还原」（`unroot.sh --apply`）——卸补丁挂载、还原 `sdv` 原值、删 `/var/car-menu` 等残留、恢复 `xpin`、卸载 Tailscale（可勾选保留）、用首次 root 时的快照还原被覆盖的 ssh 文件并移除 Root 通道；详见 [docs/restore-and-ota.md](../docs/restore-and-ota.md) |
 | **② 车机配置开关** | 隧道连通后自动调用车机 `/usr/local/bin/ldvs` 拉取全量配置并与内置 320 项候选表合并展示真实当前值；支持搜索键名 / 中文说明 / 模块、按类别与模块筛选、只看已改动；选中后可「打开 (true)」「关闭 (false)」或写入自定义值（走 `sdv` 并回读校验）；写前把旧值记入 `config_changes.csv`，初读值保存在 `initial_config.json`，支持「还原此项」「一键还原初读值」「导出 CSV」「探测 sdv / ldvs」。车机离线时只能浏览内置默认值，不能写入 |
 | **③ 自定义命令** | 单行命令经 `ssh root@127.0.0.1 -p 2200` 在车机上执行，输出与报错实时回显（流式轮询），默认 120 秒超时，可随时停止；↑ / ↓ 翻历史；内置系统信息、磁盘、内存、`ldvs`、`uptime/uname` 等快捷命令 |
 | **④ 文件管理** | 默认 `/home/tesla`，可浏览目录、进入上一级、输入绝对路径跳转；双击目录进入、双击文本文件打开到编辑器（上限 1 MB）；保存前自动把原文件复制为 `.bak`，可「还原 .bak」；支持上传（≤ 8 MB）与导出选中文件（≤ 8 MB）；路径必须为绝对路径，经 `posixpath.normpath` 归一化 |
@@ -121,6 +122,7 @@ python3 app.py --view rootssh
 - 文件：`/api/rootssh/files/{list,read,save,restore,upload,download}`
 - AI：`/api/rootssh/ai/{config,test,match,write}`
 - 依赖：`/api/rootssh/install-deps`（asyncssh）、`/api/rootssh/install-patch-deps`（capstone + pyelftools）
+- 后路：`POST /api/rootssh/unroot`（`{apply:false}` 只读检查；`{apply:true, keep_tailscale?:true}` 下发清理并还原，成功后同时停掉本机 HTTP / 反向 SSH 服务）
 - 补丁：`/api/patches/{status,preflight}`、`/api/patches/sentry/{apply,revert,live/apply,live/revert,locate}`、`/api/patches/groups/{list,apply,revert}`、`/api/patches/sr/{apply,revert}`（写接口全部持 `OPS_LOCK`，启用前强制 preflight，不通过返回 412）
 
 `/api/state` 的 `rootssh` 字段聚合了网卡、服务状态、依赖、fixip 元信息、AI 配置（脱敏）与隧道状态。

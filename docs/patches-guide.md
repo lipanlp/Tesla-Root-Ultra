@@ -24,7 +24,7 @@
 | 同上 | `hasWebcamFeature` 入口（动态符号 `_ZN12VehicleUtils16hasWebcamFeatureEv`） | 同样改 `b801000000c3`，让 `VehicleConfig.webcam_supported` / `VehicleState.webcam_available` 上报 true；找不到符号只记一条警告，不挡主流程 |
 | `libQtCarGUI.so.1.0.0` | 三处运行时定位（`.dynstr → .dynsym → st_value 经 PT_LOAD 换算`） | ① `hasMobileDashcamViewer`：函数体里 `cmp …,0x434e` 紧跟的 jcc → 无条件跳（找不到才退回入口恒 true）；② `mobileDashcamViewerEnabled` 入口恒 true；③ `WebcamSwitch::updateSwitch` 里 `call …; test al,al; je` 的 `je` 抹成 `90 90`（无 premium 时不再禁用实时画面开关） |
 | `/etc/sv/hermes-livestream/run` | 用 `awk` 生成去掉 `if /usr/bin/is-factory-gated … fi` 段的副本 `/tmp/hl_run.patched` | bind-mount 覆盖 run 并 `sv up hermes-livestream`；原件备份到 `/tmp/hl_run.orig` |
-| `sdv` | `FEATURE_CamViewerServiceEnabled true`、`GUI_CamViewerServiceEnabled true`、`GUI_mobileCameraAccessEnabled true`（10 次重试 + `lv` 回读确认） | 持久配置开关；回滚时前两项写回 false、`GUI_mobileCameraAccessEnabled` 写回 false |
+| `sdv` | `FEATURE_CamViewerServiceEnabled true`、`GUI_CamViewerServiceEnabled true`、`GUI_mobileCameraAccessEnabled true`（10 次重试 + `lv` 回读确认） | 持久配置开关；**写前先把原值记进 `/var/car-menu/.sdv_originals`**（`_snap_sdv_cmd`，只在首次记录），回滚时 `_restore_sdv_cmd` 按记录还原，没记录/unknown 才回 `false` |
 | 标志文件 | `/tmp/dashcam/remote_dashcam_enabled`（`chown tesla:tesla`，`chmod 770`） | 必须在服务拉起之后创建，否则会被重启清掉 |
 
 `QtCarServer` 的补丁副本在 `/tmp/QtCarServer.patched`，`bind-mount` 前先 `echo 0 > /sys/kernel/security/xpin/enforce`（否则 xpin 会拒绝挂载），停 `qtcar-carserver` → 复制并 `dd` 打补丁 → 逐处 `od` 回读 → `mount --bind` → `sv start`；GUI 部分同理操作 `qtcar`，并把三处偏移 / 原字节 / 新字节记进 `/var/car-menu/gui_guard.json`（下次启用直接沿用，换固件时才重新按符号定位）。
@@ -181,6 +181,8 @@ CLI 的 `--apply` 不做 API 层那层 preflight 预检（直接调模块，模�
 3. **B 区**：七组偏移与 old 字节全部绑定固件；任何一处不符 preflight 会 412 阻断，不要绕过。
 4. **C 区**：`ORIG_LIB` / `ORIG_ZIP` / `JUNC_HASH` 不符时 preflight 与 `build_lib` / `build_zip` 都会拒绝；需要重新分析并更新哈希、偏移与关键字节表。
 5. 更新后先跑单元测试（`python3 -m unittest tests.test_patches`）再上车只读验证。
+
+> 想一次性把补丁、Root 通道与 Tailscale 都撤掉：用「① 通道 → 还原与清理（后路）」或车机上的 `rootssh/unroot.sh --apply`，详见 [restore-and-ota.md](restore-and-ota.md)。
 
 ## 9. 排障
 

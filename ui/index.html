@@ -919,7 +919,20 @@ exit</code><button type="button" class="copy-btn" data-action="copy" data-label=
               <button type="button" class="btn ghost" data-action="rs-stop" id="rsStopBtn">停止后台服务</button>
             </div>
             <div id="rsOpStatus" class="rs-info"></div>
-            <div class="rs-info">用法：插好专用 U 盘 → 点「一键制作 U 盘并启动 SSH」→ 把 U 盘插到车机 USB 口，等 3~5 秒再拔出 → 状态栏「车机隧道 2200：已连通」后点「进入 Root SSH」，或直接使用 ②~⑤ 页。换 Wi-Fi 后需要重新制作 U 盘。</div>
+            <div class="rs-info">用法：插好专用 U 盘 → 点「一键制作 U 盘并启动 SSH」→ 把 U 盘插到车机 USB 口，等 3~5 秒再拔出 → 状态栏「车机隧道 2200：已连通」后点「进入 Root SSH」，或直接使用 ②~⑥ 页。换 Wi-Fi 后需要重新制作 U 盘。</div>
+          </section>
+
+          <section class="card" id="rsUnrootCard">
+            <div class="card-head">
+              <div class="card-title"><span class="step">4</span><div><h2>还原与清理（后路）</h2><p>把车机还原到 Root 之前：卸补丁挂载、还原配置原值、移除 Root 通道文件与（可选的）Tailscale 自启项</p></div></div>
+            </div>
+            <div class="rs-actions">
+              <label class="rs-check"><input type="checkbox" id="rsUnrootKeepTs"> 保留 Tailscale（不卸载）</label>
+              <button type="button" class="btn ghost sm" data-action="rs-unroot-check" id="rsUnrootCheckBtn">只读检查残留</button>
+              <button type="button" class="btn ghost sm" data-action="rs-unroot-apply" id="rsUnrootBtn">清理车机并还原</button>
+            </div>
+            <div class="rs-info">「只读检查」只列出会被清理 / 还原的项目（dry-run，不改任何东西）；「清理」会把 <code>rootssh/unroot.sh --apply</code> 下发到车机 <code>/tmp</code> 并以独立会话执行：先清补丁与配置、卸载 Tailscale，<b>最后</b>才停 Root 通道，所以隧道随后断开是预期行为；日志在车机 <code>/tmp/tesla-unroot.log</code>（重启自动清空）。清理前请先恢复 U 盘原扇区、导出需要保留的配置 CSV，并在清理后 <code>reboot</code> 车机。详见 <code>docs/restore-and-ota.md</code>。</div>
+            <div id="rsUnrootBox" class="rs-code-out hidden"></div>
           </section>
         </div>
         <aside class="col-side">
@@ -3912,6 +3925,49 @@ async function rsDoAiWriteExec() {
   }
 }
 
+/* ---------- ④ 还原与清理（后路）：只读检查 / 下发 unroot.sh ---------- */
+async function rsDoUnrootCheck() {
+  const box = $("#rsUnrootBox");
+  if (!rsTunnelUp() && !S.demo) {
+    if (box) { box.classList.remove("hidden"); box.textContent = "车机隧道未连通：先建立 Root SSH 通道再检查。"; }
+    toast("车机隧道未连通", "error"); return;
+  }
+  if (box) { box.classList.remove("hidden"); box.textContent = "正在车机上做只读检查（dry-run）…"; }
+  rsLog("开始只读检查车机残留（dry-run）");
+  const res = await rsApi("/api/rootssh/unroot", { apply: false });
+  if (res && res.ok) {
+    if (box) box.textContent = res.output || "（没有输出）";
+    rsLog("只读检查完成：结果见「还原与清理」面板");
+  } else {
+    const m = (res && (res.error || res.msg)) || "检查失败";
+    if (box) box.textContent = "只读检查失败：" + m;
+    rsLog("只读检查失败：" + m); toast(m, "error");
+  }
+}
+function rsUnrootModal() {
+  const keep = !!($("#rsUnrootKeepTs") && $("#rsUnrootKeepTs").checked);
+  S.modal = { type: "rs-confirm", danger: true, icon: "alert", kind: "rs-unroot", keepTailscale: keep,
+    title: "清理车机上的 Root 痕迹并还原？",
+    desc: "将卸掉补丁挂载、还原 sdv 配置原值、移除 Root 通道（密钥恢复到 Root 前快照、脚本与日志），" + (keep ? "本次保留 Tailscale。" : "并卸载 Tailscale kit（tailnet 管理后台里的设备需要你手动删除）。") + "执行后本页隧道会断开，脚本在车机上继续跑完；建议随后 reboot 车机，并确认 U 盘原扇区已恢复。",
+    confirmLabel: "清理并还原" };
+  renderModal();
+}
+async function rsDoUnrootApply() {
+  const keep = !!($("#rsUnrootKeepTs") && $("#rsUnrootKeepTs").checked);
+  const box = $("#rsUnrootBox");
+  rsLog("下发车机清理脚本（apply" + (keep ? "，保留 Tailscale" : "") + "）");
+  const res = await rsApi("/api/rootssh/unroot", { apply: true, keep_tailscale: keep });
+  if (res && res.ok) {
+    if (box) { box.classList.remove("hidden"); box.textContent = (res.message || "已下发清理") + "\n车机日志：/tmp/tesla-unroot.log（重启后自动清空）"; }
+    toast("已下发清理；隧道将断开，请稍候查看车机日志并重启", "info");
+    try { await rsRefreshStatus(); } catch (e) { /* 隧道已断开属预期 */ }
+  } else {
+    const m = (res && (res.error || res.msg)) || "清理失败";
+    if (box) { box.classList.remove("hidden"); box.textContent = "清理失败：" + m; }
+    rsLog("清理失败：" + m); toast(m, "error");
+  }
+}
+
 function rsConfirmOk() {
   const m = S.modal;
   if (!m || m.type !== "rs-confirm") return;
@@ -3927,6 +3983,7 @@ function rsConfirmOk() {
   else if (kind === "rs-ai-write") rsDoAiWriteExec();
   else if (kind === "pt-apply") ptDoApply(m.area, m.id, m.live);
   else if (kind === "pt-revert") ptDoRevert(m.area, m.id, m.live);
+  else if (kind === "rs-unroot") rsDoUnrootApply();
 }
 
 function rsHandleAction(action, el) {
@@ -3937,6 +3994,8 @@ function rsHandleAction(action, el) {
     case "rs-make": rsOpenMakeModal(); return true;
     case "rs-start": rsDoStart(); return true;
     case "rs-stop": rsDoStop(); return true;
+    case "rs-unroot-check": rsDoUnrootCheck(); return true;
+    case "rs-unroot-apply": rsUnrootModal(); return true;
     case "rs-check": rsRefreshStatus().then(() => toast("已刷新状态", "info")); return true;
     case "rs-install-deps": rsDoInstallDeps(); return true;
     case "rs-inspect": rsDoInspect(); return true;
@@ -4179,6 +4238,23 @@ function demoRsApi(path, body) {
       st.deps.asyncssh = true; st.deps.version = "2.25.0";
       return later(() => ({ ok: true, message: "asyncssh 已安装，可启动反向 SSH 服务", deps: clone().deps, status: clone() }), 1200);
     }
+    case "/api/rootssh/unroot": {
+      if (body && body.apply) {
+        st.tunnel.up = false; st.http.up = false; st.rev.up = false;
+        return later(() => ({ ok: true, started: true, mode: "apply", local_services_stopped: true, log: "/tmp/tesla-unroot.log",
+          message: "演示模式：已模拟下发车机清理并还原（未触碰任何车机）" }), 500);
+      }
+      return later(() => ({ ok: true, mode: "dry-run", output: [
+        "== Tesla Root Suite · 车机还原 ==", "模式：只读检查（dry-run，不改任何东西；加 --apply 才真正执行）", "",
+        "[1/7] 补丁 bind-mount：2 层", "  - /usr/tesla/UI/lib/libQtCarGUI.so.1.0.0", "  umount /usr/tesla/UI/lib/libQtCarGUI.so.1.0.0（失败则 umount -l 兜底）", "",
+        "[2/7] sdv 配置开关（还原到 .sdv_originals 里记录的原值；没记录按 false）", "  执行：sdv FEATURE_CamViewerServiceEnabled true", "  执行：sdv GUI_CamViewerServiceEnabled false", "  执行：sdv GUI_mobileCameraAccessEnabled true", "",
+        "[3/7] 删除补丁残留文件", "  删除：/var/car-menu", "  删除：/tmp/QtCarServer.patched", "",
+        "[4/7] 恢复 xpin/enforce = 1（若该节点存在）", "  写 1 到 /sys/kernel/security/xpin/enforce", "",
+        "[5/7] Tailscale kit", "  发现 Tailscale kit：/var/lib/tailscale-kit", "  从 /etc/rc.local 去掉 # tailscale-kit 行", "  删除：/var/lib/tailscale-kit", "",
+        "[6/7] Root 通道（revwatch / sshd_tesla / 密钥 / 脚本）", "  还原：/root/.ssh/authorized_keys ← 备份 authorized_keys.root", "  删除：/home/tesla/.ssh/authorized_keys（Root 前不存在）", "  删除：/home/tesla/fixip.sh", "  删除：/home/tesla/revwatch.sh", "",
+        "[7/7] 重启服务并检查残留", "  剩余补丁挂载层：0", "", "== 只读检查完成：以上是「如果加 --apply 会做的事」，没有改动任何文件 =="
+      ].join("\n") }), 600);
+    }
     case "/api/rootssh/make-usb": {
       if (!(st.deps && st.deps.asyncssh)) return later(() => ({ ok: false, error: "缺少可选依赖 asyncssh：请点击「安装 asyncssh」" }));
       const d = dev();
@@ -4388,7 +4464,7 @@ function mockState() {
   }];
   return {
     ok: true,
-    app: { name: "Tesla Root Suite", version: "1.1.1", repo: "" },
+    app: { name: "Tesla Root Suite", version: "1.1.2", repo: "" },
     platform: "darwin", platform_label: "macOS · 演示数据", running_as_root: false,
     elevation: { can_write: true, method: "demo", label: "演示模式 · 模拟管理员授权" },
     fixed_in: "2026.38.5.13", tested_in: "2026.26.6.5 / 2026.26.200.11 / 2026.26.300.12",
