@@ -204,11 +204,14 @@ class RootSSHApiTests(unittest.TestCase):
             self.assertEqual(webapp.api_rootssh_config_restore({"key": "k"})[0], 400)
 
     def test_exec_endpoints_offline(self):
-        code, body = webapp.api_rootssh_exec({"command": "id"})
-        self.assertEqual(code, 400)
-        self.assertIn("隧道未连通", body["error"])
-        self.assertEqual(webapp.api_rootssh_exec_stop({"id": "nope"})[0], 404)
-        self.assertTrue(webapp.api_rootssh_exec({"command": ""})[1]["ok"] is False)
+        # 必须把「隧道是否就绪」显式打桩为离线：真实使用中 rootssh_runtime 可能正连着车机，
+        # 不打桩的话这个「offline」用例会真的在车机上执行命令（也不 hermetic）。
+        with mock.patch.object(rso, "_tunnel_ready", return_value=False):
+            code, body = webapp.api_rootssh_exec({"command": "id"})
+            self.assertEqual(code, 400)
+            self.assertIn("隧道未连通", body["error"])
+            self.assertEqual(webapp.api_rootssh_exec_stop({"id": "nope"})[0], 404)
+            self.assertTrue(webapp.api_rootssh_exec({"command": ""})[1]["ok"] is False)
 
     def test_files_endpoints_offline(self):
         cases = [
@@ -219,10 +222,11 @@ class RootSSHApiTests(unittest.TestCase):
             (webapp.api_rootssh_files_upload, {"dir": "/home/tesla", "filename": "a.txt", "content_base64": "eA=="}),
             (webapp.api_rootssh_files_download, {"path": "/home/tesla/a.txt"}),
         ]
-        for fn, body in cases:
-            code, res = fn(body)
-            self.assertEqual(code, 400, (fn.__name__, res))
-            self.assertIn("隧道未连通", res["error"], fn.__name__)
+        with mock.patch.object(rso, "_tunnel_ready", return_value=False):
+            for fn, body in cases:
+                code, res = fn(body)
+                self.assertEqual(code, 400, (fn.__name__, res))
+                self.assertIn("隧道未连通", res["error"], fn.__name__)
 
     def test_ai_endpoints(self):
         with mock.patch.object(rso, "test_ai", return_value={"ok": True, "message": "ok"}):
