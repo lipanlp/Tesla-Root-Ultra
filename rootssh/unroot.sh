@@ -256,7 +256,7 @@ restore_file "$R/home/tesla/.ssh/authorized_keys" authorized_keys.home
 restore_file "$R/root/.ssh/authorized_keys" authorized_keys.root
 restore_file "$R/home/tesla/.ssh/sshd_tesla.conf" sshd_tesla.conf
 restore_file "$R/home/tesla/.ssh/id_rev" id_rev
-restore_file "$R/home/tesla/fixip.sh" fixip.sh
+do_rm "$R/home/tesla/fixip.sh"   # 这是触发命令 curl 下来的本工具脚本，没有「Root 前原件」可还原
 restore_file "$R/home/tesla/revwatch.sh" revwatch.sh
 do_rm "$R/home/tesla/revwatch.log" "$R/home/tesla/revwatch.out"
 do_rm "$R/tmp/rev_res.txt" "$R/tmp/sshd_tesla.log" "$R/tmp/sshd_tesla.pid" "$R/tmp/revwatch.pid" "$R/tmp/revwatch.trim"

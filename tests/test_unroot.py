@@ -114,7 +114,7 @@ class FakeCar:
         self.put("/home/tesla/.tesla-root-backup/.captured", "")
         self.put("/home/tesla/.tesla-root-backup/authorized_keys.root", "ORIGINAL ROOT KEY\n")
         self.put("/home/tesla/.tesla-root-backup/authorized_keys.home.absent", "")
-        self.put("/home/tesla/.tesla-root-backup/fixip.sh.absent", "")
+        self.put("/home/tesla/.tesla-root-backup/fixip.sh", "stale copy of our own script")   # 旧模板误收进备份的副本
         self.put("/home/tesla/.tesla-root-backup/revwatch.sh.absent", "")
         self.put("/home/tesla/.tesla-root-backup/sshd_tesla.conf.absent", "")
         self.put("/home/tesla/.tesla-root-backup/id_rev.absent", "")
@@ -276,9 +276,14 @@ class TemplateSnapshotTests(unittest.TestCase):
         snap_pos = text.index("snap /root/.ssh/authorized_keys authorized_keys.root")
         write_pos = text.index("cat > /home/tesla/.ssh/authorized_keys <<'EOF'")
         self.assertLess(snap_pos, write_pos)
-        for name in ("authorized_keys.home", "authorized_keys.root", "sshd_tesla.conf", "id_rev", "fixip.sh", "revwatch.sh"):
+        for name in ("authorized_keys.home", "authorized_keys.root", "sshd_tesla.conf", "id_rev", "revwatch.sh"):
             self.assertIn("snap ", text)
             self.assertIn(name, text)
+        # fixip.sh 是触发命令刚 curl 下来的本工具脚本（不是 Root 前原件），不能快照，否则清理会把它还原回来
+        self.assertNotIn("snap /home/tesla/fixip.sh", text)
+        unroot_text = (ROOT / "rootssh" / "unroot.sh").read_text(encoding="utf-8")
+        self.assertIn('do_rm "$R/home/tesla/fixip.sh"', unroot_text)
+        self.assertNotIn('restore_file "$R/home/tesla/fixip.sh"', unroot_text)
         self.assertIn(".absent", text)
         self.assertIn(": > \"$BK/.captured\"", text)
 

@@ -25,7 +25,7 @@ if [ ! -f "$BK/.captured" ]; then
   snap /root/.ssh/authorized_keys authorized_keys.root
   snap /home/tesla/.ssh/sshd_tesla.conf sshd_tesla.conf
   snap /home/tesla/.ssh/id_rev id_rev
-  snap /home/tesla/fixip.sh fixip.sh
+# fixip.sh 是触发命令刚 curl 下来的本工具脚本（不是 Root 前就有的文件），不快照，清理时直接删除
   snap /home/tesla/revwatch.sh revwatch.sh
   : > "$BK/.captured" 2>/dev/null
 fi
