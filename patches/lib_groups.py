@@ -226,6 +226,11 @@ def _probe(ids):
     lines = ["echo __B__"]
     for var in vars_:
         f = FILES[var]
+        # 状态读取目标：共享副本已生成就用副本，否则回落到 /usr 原件（只读）。
+        # 副本是在第一次启用需要它的组时才创建的；不回落到原件的话，drivemodes/summon/fsd
+        # 这类用到 libVAPI / libUtils 副本的组在首次启用前会被误判成「字节不符（unknown）」。
+        lines.append('PV_%s=%s; [ -f "$PV_%s" ] || PV_%s=%s'
+                     % (var, f["copy"], var, var, f["path"]))
         lines.append("printf 'SZ %%s %%s\\n' %s \"$(stat -c %%s %s 2>/dev/null)\""
                      % (var, f["copy"]))
         lines.append("printf 'OG %%s %%s\\n' %s \"$(stat -c %%s %s 2>/dev/null)\""
@@ -237,9 +242,9 @@ def _probe(ids):
     for gid in lib_ids:
         for i, p in enumerate(BY_ID[gid]["patches"]):
             n = len(p["new"]) // 2
-            lines.append("printf 'BT %%s %%s %%s\\n' %s %d \"$(od -An -tx1 -j %d -N %d %s "
+            lines.append("printf 'BT %%s %%s %%s\\n' %s %d \"$(od -An -tx1 -j %d -N %d \"$PV_%s\" "
                          "2>/dev/null | tr -d ' \\n')\""
-                         % (gid, i, p["off"], n, FILES[p["var"]]["copy"]))
+                         % (gid, i, p["off"], n, p["var"]))
     if "noelon" in ids:
         lines.append("printf 'NS %%s\\n' \"$(grep -l '%s' /etc/sv/*/run 2>/dev/null | wc -l "
                      "| tr -d ' ')\"" % NE_MARK)
@@ -254,9 +259,13 @@ def _probe(ids):
     if not ok or "__B__" not in o:
         return None, (e or "无输出")
     body = o.split("__B__", 1)[1].split("__E__", 1)[0]
+    return _parse_probe_body(body), ""
 
+
+def _parse_probe_body(body):
+    """解析 _probe 的输出（__B__ … __E__ 之间）。"""
     d = {"sz": {}, "og": {}, "mt": {}, "bt": {}, "no": {}}
-    for line in body.splitlines():
+    for line in (body or "").splitlines():
         p = line.split()
         if not p:
             continue
@@ -277,7 +286,7 @@ def _probe(ids):
             d["stub_file"] = p[1]
         elif tag == "NO" and len(p) >= 4:
             d["no"][p[1]] = (p[2], p[3])
-    return d, ""
+    return d
 
 
 def _classify(g, d):

@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import secrets
+import socket
 import subprocess
 import sys
 import threading
@@ -53,7 +54,7 @@ def build_state() -> dict:
         "ok": True,
         "app": {
             "name": "Tesla Root Suite",
-            "version": "1.1.2",
+            "version": "1.1.3",
             "repo": "",
         },
         "platform": platform.system().lower(),
@@ -535,7 +536,8 @@ def api_rootssh_make_usb(body: dict):
         return 400, {"ok": False, "error": "触发命令不合法：" + cmd_err}
     payload, layout = core.build_payload(trigger)
 
-    started = rsk.service_start([ip], nic.get("mac", ""), bind_host=ip)
+    # 重新制作 U 盘：新触发会让车机重新下载 fixip.sh，所以可以安全轮换 id_rev
+    started = rsk.service_start([ip], nic.get("mac", ""), bind_host=ip, fresh_keys=True)
     if not started.get("ok"):
         return 500, started
 
@@ -1177,9 +1179,16 @@ class Server(ThreadingHTTPServer):
 
 
 def find_port(preferred: int) -> int:
+    """从 preferred 开始找第一个可绑定的回环端口。
+
+    探测 socket 必须设 SO_REUSEADDR：旧进程刚退出时 8686 上常有 TIME_WAIT 连接，
+    不设的话 bind 会失败并被误判为「端口被占用」而顺延到 8687（服务端本身是
+    allow_reuse_address=True，可以正常绑回 8686）。
+    """
     for port in range(preferred, preferred + 20):
         try:
-            with __import__("socket").socket(__import__("socket").AF_INET, __import__("socket").SOCK_STREAM) as sock:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 sock.bind(("127.0.0.1", port))
             return port
         except OSError:

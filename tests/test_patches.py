@@ -541,6 +541,62 @@ class LibGroupsLogicTests(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         self.assertTrue(res["groups"]["vent"]["ok"])
 
+    def test_status_probe_falls_back_to_original_when_shared_copy_missing(self):
+        """回归：drivemodes / summon / fsd 用到 libVAPI / libUtils 副本，首次启用前副本还不存在。
+
+        状态读取曾只读 /var/car-menu 的副本 → 这些组在启用前被误判成「字节不符（unknown）」。
+        现在状态探针在副本缺失时回落到 /usr 原件（只读）：把生成的命令交给真实 sh 跑，应全部读到 old 字节 → off。
+        """
+        gid = "drivemodes"
+        faces = lib_groups.BY_ID[gid]["patches"]
+        cg_faces = [p for p in faces if p["var"] == "CG"]
+        cv_faces = [p for p in faces if p["var"] == "CV"]
+        self.assertTrue(cg_faces and cv_faces)
+        m = MockTransport(lambda c, t: (True, "__B__\nXP 0\n__E__\n", "") if "__B__" in c else None)
+        with tr.using(m):
+            lib_groups._probe([gid])
+        cmd = [c for c in m.calls if "__B__" in c][0]
+        self.assertIn('PV_CV=/var/car-menu/libVAPI.patch; [ -f "$PV_CV" ] || PV_CV=/usr/tesla/UI/lib/libQtCarVAPI.so.1.0.0', cmd)
+        self.assertIn('-j 7697056 -N 6 "$PV_CV"', cmd)
+        self.assertNotIn("od -An -tx1 -j 7697056 -N 6 /var/car-menu/libVAPI.patch", cmd)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            (tmp / "car-menu").mkdir()
+            gui_copy = tmp / "car-menu" / "libGUI.patch"
+            vapi_orig = tmp / "libQtCarVAPI.so.1.0.0"
+            gui_orig = tmp / "libQtCarGUI.so.1.0.0"
+            util_orig = tmp / "libQtCarUtils.so.1.0.0"
+            gui_orig.write_bytes(b"orig")
+            util_orig.write_bytes(b"orig")
+            for path, subset in ((gui_copy, cg_faces), (vapi_orig, cv_faces)):
+                size = max(p["off"] + len(p["old"]) // 2 for p in subset) + 16
+                with open(path, "wb") as fh:
+                    fh.truncate(size)
+                    for p in subset:
+                        fh.seek(p["off"])
+                        fh.write(bytes.fromhex(p["old"]))
+            mounts = tmp / "mounts"
+            mounts.write_text("", encoding="utf-8")
+            xpin = tmp / "xpin_enforce"
+            xpin.write_text("0", encoding="utf-8")
+            local = (cmd.replace("/var/car-menu/libGUI.patch", str(gui_copy))
+                        .replace("/usr/tesla/UI/lib/libQtCarGUI.so.1.0.0", str(gui_orig))
+                        .replace("/var/car-menu/libVAPI.patch", str(tmp / "car-menu" / "libVAPI.patch"))
+                        .replace("/usr/tesla/UI/lib/libQtCarVAPI.so.1.0.0", str(vapi_orig))
+                        .replace("/usr/tesla/UI/lib/libQtCarUtils.so.1.0.0", str(util_orig))
+                        .replace("/sys/kernel/security/xpin/enforce", str(xpin))
+                        .replace("/proc/mounts", str(mounts)))
+            proc = subprocess.run(["sh", "-c", local], capture_output=True, text=True, timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            body = proc.stdout.split("__B__", 1)[1].split("__E__", 1)[0]
+            d = lib_groups._parse_probe_body(body)
+            self.assertEqual(len(d["bt"]), len(faces))
+            for i, p in enumerate(faces):
+                self.assertEqual(d["bt"]["%s_%d" % (gid, i)], p["old"].lower(), "patch %d (%s) 未读到原版字节" % (i, p["var"]))
+            st = lib_groups._state_lib(gid, d)
+            self.assertEqual(st["state"], "off", st)
+            self.assertFalse(st["mounted"])
+
     def test_preflight_probe_command_uses_real_fs_protocol_in_shell(self):
         """回归：探针命令曾在 FS 行把大小当 key、并用裸换行 —— 真实车机上 6 组全部被误报「文件缺失」。
 

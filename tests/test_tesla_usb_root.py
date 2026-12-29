@@ -430,11 +430,16 @@ class HelperInspectTests(unittest.TestCase):
 
     def test_inspect_decodes_written_rootssh_payload(self):
         import rootssh_kit as rsk
-        # trigger_command 会写 fixip_token：必须隔离运行时目录，不能污染仓库根目录的 rootssh_runtime/
+        # trigger_command 会写 fixip_token：必须隔离运行时目录，不能污染仓库根目录的 rootssh_runtime/。
+        # 注意：真机上仓库根可能已经存在正在使用的 rootssh_runtime（真实使用后的状态），所以断言
+        # 「测试前后仓库根的 fixip_token 没有被创建/改动」，而不是断言文件不存在。
+        live_token = ROOT / "rootssh_runtime" / "fixip_token"
+        before = live_token.read_bytes() if live_token.exists() else None
         with tempfile.TemporaryDirectory() as rt, mock.patch.dict(os.environ, {"ROOTSSH_RUNTIME": rt}):
             cmd = rsk.trigger_command(["192.168.0.22"])
             self.assertTrue(Path(rt, "fixip_token").is_file())
-        self.assertFalse((ROOT / "rootssh_runtime" / "fixip_token").exists(), "测试不应在仓库根写入 fixip_token")
+        after = live_token.read_bytes() if live_token.exists() else None
+        self.assertEqual(before, after, "测试不应在仓库根写入或改动 fixip_token")
         payload, layout = core.build_payload(cmd)
         with open(self.img, "r+b") as fh:
             fh.seek(8190 * 512)

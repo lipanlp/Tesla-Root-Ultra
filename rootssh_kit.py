@@ -937,11 +937,22 @@ def rev_stop() -> dict:
     return {"ok": True}
 
 
-def service_start(ips, mac: str = "", bind_host: str = "0.0.0.0") -> dict:
-    """启动 HTTP:8000 + 反向 SSH:2222（先生成 fixip.sh）。"""
+def service_start(ips, mac: str = "", bind_host: str = "0.0.0.0", fresh_keys: bool = False) -> dict:
+    """启动 HTTP:8000 + 反向 SSH:2222（先生成 fixip.sh）。
+
+    fresh_keys=True（「一键制作 U 盘」路径）时，若反向 SSH 服务没在跑就轮换 id_rev：新 U 盘触发
+    会让车机重新下载 fixip.sh，拿到新的隧道私钥。
+    fresh_keys=False（「只启动 SSH 通道」路径）时**不轮换**：车机上已在跑的 revwatch 用的仍是
+    上一次 fixip.sh 下发的 id_rev；轮换会让它一直 auth ok=False，必须重新插拔 U 盘才能恢复。
+    所以服务停止/重启后直接再点「只启动 SSH 通道」，车机隧道会自己重连回来。
+    """
+    started_fresh = False
     try:
-        if not rev_running():
+        if fresh_keys and not rev_running():
             rotate_rev_key()
+            started_fresh = True
+        else:
+            ensure_keys()
         http_res = http_start(ips, mac, bind_host=bind_host)
     except KitError as exc:
         return {"ok": False, "error": str(exc)}
@@ -953,11 +964,16 @@ def service_start(ips, mac: str = "", bind_host: str = "0.0.0.0") -> dict:
         http_stop()
         return rev_res
     return {"ok": True, "http": http_res, "rev": rev_res,
+            "rev_key_rotated": bool(fresh_keys and started_fresh),
             "message": "SSH 通道服务已启动：HTTP %d / 反向 SSH %d" % (http_port(), rev_port())}
 
 
 def rotate_rev_key() -> None:
-    """每次启动服务换一把新的 id_rev（旧 fixip.sh 里的私钥作废）。"""
+    """轮换 id_rev（旧 fixip.sh 里的隧道私钥作废）。
+
+    只在「重新制作 U 盘」（service_start(..., fresh_keys=True)）或手动调用时执行；
+    普通的停止/只启动 SSH 通道不轮换，否则车机上已有的 revwatch 会认证失败。
+    """
     priv = key_paths()["rev"]
     for path in (priv, Path(str(priv) + ".pub")):
         try:

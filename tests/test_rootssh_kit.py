@@ -100,6 +100,33 @@ class TriggerAndFixipTests(RootSSHKitTestBase):
         self.assertEqual(before["tesla"], after["tesla"])
         self.assertEqual(before["host_rev"], after["host_rev"])
 
+    def test_service_restart_does_not_rotate_rev_key(self):
+        """回归：服务停止后再「只启动 SSH 通道」不能轮换 id_rev —— 车机上已落地的 revwatch 用的是旧私钥。
+
+        只有「一键制作 U 盘」（fresh_keys=True）才轮换（车机会重新下载 fixip.sh 拿到新私钥）。
+        """
+        with mock.patch.object(rsk, "rev_running", return_value=False), \
+             mock.patch.object(rsk, "rotate_rev_key") as rot, \
+             mock.patch.object(rsk, "ensure_keys") as ens, \
+             mock.patch.object(rsk, "http_start", return_value={"ok": True}), \
+             mock.patch.object(rsk, "rev_start", return_value={"ok": True, "already": False}):
+            res = rsk.service_start(["192.168.50.2"], "", bind_host="192.168.50.2")
+            self.assertTrue(res["ok"])
+            rot.assert_not_called()
+            ens.assert_called_once()
+            self.assertFalse(res["rev_key_rotated"])
+            res2 = rsk.service_start(["192.168.50.2"], "", bind_host="192.168.50.2", fresh_keys=True)
+            self.assertTrue(res2["ok"])
+            rot.assert_called_once()
+            self.assertTrue(res2["rev_key_rotated"])
+            # 反向 SSH 已在跑时，即使 fresh_keys=True 也不轮换（否则马上失配）
+            with mock.patch.object(rsk, "rev_running", return_value=True):
+                rot.reset_mock()
+                res3 = rsk.service_start(["192.168.50.2"], "", bind_host="192.168.50.2", fresh_keys=True)
+            self.assertTrue(res3["ok"])
+            rot.assert_not_called()
+            self.assertFalse(res3["rev_key_rotated"])
+
     def test_fixip_render_replaces_placeholders(self):
         info = rsk.render_fixip(["192.168.50.2", "10.0.0.5"], "AA:BB:CC:DD:EE:FF")
         text = Path(info["path"]).read_text(encoding="utf-8")

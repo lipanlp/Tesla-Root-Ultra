@@ -124,7 +124,7 @@ python3 usb_core.py --hex --command '/bin/sh -c "printf usb-cmd-ok >/run/usb-cmd
 双击启动器 →「车机 Root SSH」：选同网段网卡与专用 U 盘 →「一键制作 U 盘并启动 SSH」→ 车机插拔 U 盘 → 状态栏「车机隧道 2200 已连通」→ 使用 ②~⑥ 页。
 
 - 本机 HTTP `所选网卡IP:8000` 只对带随机 `?t=` token 的 `GET /fixip.sh` 响应；反向 SSH `:2222` 只接受 `rev` 用户 + 本机生成的 `id_rev` 公钥，转发的目标白名单仅 `127.0.0.1/::1` 的 `2200/2201`；车机侧独立 sshd 只监听 `127.0.0.1:2222`。
-- 密钥每次安装重新生成，保存在 `rootssh_runtime/keys/`（已 `.gitignore`，权限 0600）；仓库内**没有任何私钥**。
+- 密钥首次制作 U 盘时生成、放在 `rootssh_runtime/keys/`（已 `.gitignore`，权限 0600）；**重新制作 U 盘**才会轮换 `id_rev`，「停止后台服务 → 只启动 SSH 通道」不会轮换，车机上的隧道会自动重连。仓库内**没有任何私钥**。
 - 配置写入只允许内置 320 项候选表中的键，写入后立即 `lv` 回读；文件保存前备份 `.bak`；AI 只能给候选与建议值，写入需确认并回读校验。
 - 详细步骤、端口表、排障见 [rootssh/README.md](rootssh/README.md) 与 [rootssh/catalog.tsv](rootssh/catalog.tsv)。
 
@@ -177,6 +177,7 @@ python3 -m unittest discover -s tests -v
 
 ## 变更记录
 
+- **1.1.3**：修两个实车使用中暴露的问题 —— ① 补丁组「读取现状」在共享副本还没生成时（drivemodes / summon / fsd 首次启用前）只读 `/var/car-menu` 副本，被误判成「字节不符（unknown）」→ 现在副本缺失时回落到 `/usr` 原件只读核对（preflight 不变）；② `service_start()` 原来每次启动服务都轮换 `id_rev`，导致「停止后台服务 → 只启动 SSH 通道」或重启本工具后，车机上已在跑的 revwatch 认证一直失败 → 现在只有「一键制作 U 盘」（`fresh_keys=True`）才轮换；另修 `find_port()` 未设 `SO_REUSEADDR` 导致刚退出旧进程后端口被误判占用而顺延的问题。
 - **1.1.2**：给「后路」补齐工具与文档 —— `fixip.sh` 首次运行先把会被覆盖的 6 个文件快照到 `/home/tesla/.tesla-root-backup/`；补丁 A 区在写 sdv 开关前把原值记进 `/var/car-menu/.sdv_originals`，回滚/清理按记录还原；新增车机侧 `rootssh/unroot.sh`（默认 dry-run，`--apply` 才动手：停服务 → 逐层卸载 → 还原 sdv → 删补丁残留 → 还原 xpin → 卸载 Tailscale → 还原本工具覆盖的 ssh 文件/通道 → 重启服务）、`POST /api/rootssh/unroot` 与「① 通道 → 还原与清理（后路）」卡片；新增 [docs/restore-and-ota.md](docs/restore-and-ota.md)（还原边界、逐项清单、自检、OTA 前流程、风险）。
 - **1.1.1**：修复审查发现的 4 个实车/真盘必现问题 —— B 区 preflight 的 `FS` 输出协议（var 必须在第 2 列，否则 6 组全部被误报文件缺失）、A 区 `locate()` 引用已删除脚本与未定义 `ROOT`、A 区 CLI 缺少 `emit()`、helper 在 4Kn 设备上按 512 字节读 MBR（EINVAL / WinError 87）、Windows 4Kn 几何返回的单位（应为 512 字节单位）。补齐对应回归测试（含把探针命令交给真实 `sh` 执行的用例、给 helper 套「只允许整块 I/O」守卫的 4Kn 用例）；测试不再向仓库根写 `rootssh_runtime/`；新增 `runtime_paths.py` 拆分只读资源与可写数据目录。
 
