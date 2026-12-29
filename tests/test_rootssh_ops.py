@@ -70,6 +70,33 @@ class ConfigTests(OpsTestBase):
         vals = ops.parse_ldvs(text)
         self.assertEqual(vals, {"FEATURE_A": "true", "FEATURE_B": "12", "FEATURE_C": "bad key", "FEATURE_D": "[a,b]"})
 
+    def test_parse_ldvs_real_car_csv_format(self):
+        """回归：真实车机 ldvs 输出是 `Name,Value` CSV（值可含逗号/等号），不是 key=value。
+
+        旧解析只按 '=' 切，导致 read_live() 拿不到值、sdv 写入后回读为空而被误报「写入失败」。
+        """
+        text = ("Name,Value\n"
+                "FEATURE_autoshiftDREnabled,true\n"
+                "BLUETOOTH_pairedHidDeviceInfo,AAAAAA==\n"
+                "CARSERVER_connNetStats,Total=[24332196, 21239852], Map=[cellular-13=0,9786779]\n"
+                "GUI_gearSliderElements,{neutral:(x:1653,y:789,w:103,h:150)}\n"
+                "EMPTY_value,\n"
+                "noisy line without separator\n"
+                "bad key,true\n")
+        vals = ops.parse_ldvs(text)
+        self.assertEqual(vals["FEATURE_autoshiftDREnabled"], "true")
+        self.assertEqual(vals["BLUETOOTH_pairedHidDeviceInfo"], "AAAAAA==")
+        self.assertEqual(vals["CARSERVER_connNetStats"], "Total=[24332196, 21239852], Map=[cellular-13=0,9786779]")
+        self.assertEqual(vals["GUI_gearSliderElements"], "{neutral:(x:1653,y:789,w:103,h:150)}")
+        self.assertEqual(vals["EMPTY_value"], "")
+        self.assertNotIn("Name", vals)
+        self.assertNotIn("bad key", vals)
+        self.assertEqual(len(vals), 5)
+
+    def test_parse_ldvs_legacy_equals_format_still_works(self):
+        vals = ops.parse_ldvs("FEATURE_A=true\nFEATURE_B=[a,b]\nFEATURE_C=[x,y]\n")
+        self.assertEqual(vals, {"FEATURE_A": "true", "FEATURE_B": "[a,b]", "FEATURE_C": "[x,y]"})
+
     def test_dump_offline_uses_defaults(self):
         with mock.patch.object(rsk, "tunnel_up", return_value=False):
             d = ops.dump_config()

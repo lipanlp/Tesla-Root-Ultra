@@ -54,7 +54,7 @@ def build_state() -> dict:
         "ok": True,
         "app": {
             "name": "Tesla Root Suite",
-            "version": "1.1.3",
+            "version": "1.1.4",
             "repo": "",
         },
         "platform": platform.system().lower(),

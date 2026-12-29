@@ -124,15 +124,27 @@ def _looks_changed(cur, ini) -> bool:
 
 
 def parse_ldvs(text: str) -> dict:
-    """ldvs 输出解析：每行 key=value，忽略含空白的键名与噪声行。"""
+    """解析 `ldvs` 输出为 {name: value}。
+
+    真实车机（Debug.get_data_values，csv=true）输出的是 `Name,Value` 逗号分隔，值里还可能含逗号或
+    等号（例如 `CARSERVER_connNetStats,Total=[...]`、`BLUETOOTH_pairedHidDeviceInfo,AAAAAA==`）；
+    测试 mock / 旧版输出是 `key=value`。两种都支持：以一行里**最先出现的** `,` 或 `=` 作为分隔符。
+    表头 `Name,Value`、噪声行、键名含空格的行忽略。
+    """
     vals: dict = {}
-    for line in text.splitlines():
+    for line in (text or "").splitlines():
         line = line.strip()
-        if not line or "=" not in line:
+        if not line:
             continue
-        key, _, value = line.partition("=")
+        comma, eq = line.find(","), line.find("=")
+        if comma < 0 and eq < 0:
+            continue
+        if comma >= 0 and (eq < 0 or comma < eq):
+            key, value = line.split(",", 1)
+        else:
+            key, value = line.split("=", 1)
         key, value = key.strip(), value.strip()
-        if not key or " " in key:
+        if not key or " " in key or (key == "Name" and value == "Value"):
             continue
         vals[key] = value
     return vals
