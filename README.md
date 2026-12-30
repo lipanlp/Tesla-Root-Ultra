@@ -1,6 +1,6 @@
 # Tesla Root Ultra
 
-把两条特斯拉车机研究路线合并成的一套本地工具：**U 盘 Root 写入 + Tailscale 入口 + 反向 SSH 通道 + 车机二进制补丁引擎**，macOS / Windows / Linux 通用，纯 Python 标准库 + 单文件 Web UI，零编译。
+把两条特斯拉车机研究路线合并成的一套本地工具：**U 盘 Root 写入 + Tailscale 入口 + 反向 SSH 通道 + 车机二进制补丁引擎**，macOS / Windows / Linux 通用，纯 Python 标准库 + 单文件 Web UI，零编译。界面采用极简全出血设计语言，支持**自动 / 浅色 / 深色**三态主题一键切换。
 
 - **U 盘 Root 写入**：自动识别外置 USB 磁盘，按条件逐项预检，构造 512 字节 Intel ISM 负载，一键备份原扇区并写入整盘 `N-2`，写入后逐字节回读校验，可一键恢复。支持 **512 B 传统盘与 4Kn（4096 B 逻辑块）盘**（整块读改写），并可在无 U 盘时导出**离线镜像**。
 - **车机 Tailscale 入口**：车机 root 之后，生成安装命令、打包离线安装包、给出三种安装方式。
@@ -25,17 +25,19 @@
 
 ## 界面预览
 
-> 截图使用界面内置的**演示模式**（`?demo=1` 或直接打开 `ui/index.html`），全部为模拟数据，不会触碰真实磁盘或车机。
+> 截图使用界面内置的**演示模式**（`?demo=1` 或直接打开 `ui/index.html`），全部为模拟数据，不会触碰真实磁盘或车机。右上角支持 **自动 / 浅色 / 深色** 主题实时切换。
 
-**「U 盘 Root 写入」**：设备预检、命令配置、负载预览（十六进制 / ASCII / SHA-256）、一键写入与恢复。
+**「U 盘 Root 写入」（深色 / 浅色双主题）**：设备预检、命令配置、负载预览（十六进制 / ASCII / SHA-256）、一键写入与恢复。
 
-![U 盘 Root 写入界面](docs/screenshots/usb-root.png)
+![U 盘 Root 写入界面（深色）](docs/screenshots/usb-root.png)
+
+![U 盘 Root 写入界面（浅色）](docs/screenshots/usb-root-light.png)
 
 **「车机 Tailscale 入口」**：填表生成带字节进度条的 stage-1 命令，一键打包离线包。
 
 ![车机 Tailscale 入口界面](docs/screenshots/car-tailscale.png)
 
-**「车机 Root SSH」**：①~⑤ 原有功能。
+**「车机 Root SSH」**：①~⑤ 通道、车机配置开关、自定义命令、文件管理与 AI 帮改。
 
 ![车机 Root SSH · U 盘 / SSH 通道](docs/screenshots/rootssh-channel.png)
 
@@ -43,7 +45,7 @@
 
 ![车机 Root SSH · AI 帮改](docs/screenshots/rootssh-ai.png)
 
-**「车机 Root SSH · ⑥ 车机补丁」**（新增）：传输通道切换、A/B/C 三区卡片、每项「读取现状 / 启用 / 回滚」、演示模式 Mock 状态。
+**「车机 Root SSH · ⑥ 车机补丁」**：传输通道切换、A/B/C 三区卡片、每项「读取现状 / 启用 / 回滚」、演示模式 Mock 状态。
 
 ![车机 Root SSH · 车机补丁](docs/screenshots/patches-sentry.png)
 
@@ -179,6 +181,7 @@ python3 -m unittest discover -s tests -v
 
 ## 变更记录
 
+- **1.2.0（Tesla Root Ultra）**：品牌更名为 **Tesla Root Ultra**，重构整套单文件 Web UI 视觉体系 —— 全出血暖灰（浅色 `#e3e3e0`）与哑光深灰（深色 `#1d1d21`）双主题 + 顶栏「自动 / 浅色 / 深色」一键切换、无边框大圆角色调卡片、反色浮动胶囊导航栏、圆角胶囊按钮与高对比终端/十六进制预览面板；同步更新全部演示截图。
 - **1.1.6**：**执行通道 ②~⑥ 通用** —— 「⑥ 车机补丁 → 执行通道」的隧道 / Tailscale 选择现在对 ② 配置开关、③ 自定义命令、④ 文件管理、⑤ AI 帮改、「清理车机」同样生效（各 API 的 `transport` 字段；`rootssh_ops` 加了 `ops_transport()` ContextVar 与 `_run_ssh/_ssh_raw/_remote_up` 包装，③ 的后台线程显式继承通道）。Tailscale 模式新增端口输入（默认 **2222** = 工具自己的 sshd_tesla，自动用 `rootssh_runtime/keys/id_tesla`，**不需要改 tailnet ACL**；填 22 = Tailscale SSH，需 ACL 允许 ssh root）。选了 Tailscale 而不可达时直接报「执行通道不可达」而不回落隧道。
 - **1.1.5**：Tailscale kit 适配真车 —— ① 真车 `/var`、`/home` 是 `noexec` 挂载，新增 `ensure_bin_exec`，并让生成的 `ts` 包装器与 `start-tailscaled.sh` 在执行前自检：不能执行时把 `$INSTALL_DIR/bin` 自 bind-mount 并 `remount,bind,exec`（重启后脚本自动重挂）；② 该车 rootfs 只读、用 runit，没有 systemd / 可写 rc.local / cron / local.d，kit 装不了开机自启（安装输出 `开机自启 : none`）；`fixip.sh` 末尾现在会在检测到已安装的 Tailscale kit 时顺带拉起 `tailscaled`（重新插拔 U 盘重建 Root 通道时，Tailscale 一起恢复）。
 - **1.1.4**：修「② 车机配置开关」在真实车机上的回读误报 —— 车机 `ldvs` 输出是 `Name,Value` CSV（值里可再含逗号/等号），原 `parse_ldvs` 只按 `=` 切分，导致 `read_live()` 拿不到值、`sdv` 写入成功后回读为空被误报「写入失败」，初读值也存成了无效条目；现在 CSV 与 `key=value` 两种格式都支持（以行内最先出现的 `,` 或 `=` 为分隔符，跳过 `Name,Value` 表头）。
