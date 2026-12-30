@@ -128,16 +128,18 @@ def _jcc_after_cn(md, data, start, size):
                 hits.append({"offset": off, "old": data[off:off + 2].hex(),
                              "new": "eb" + data[off + 1:off + 2].hex(),
                              "kind": "jcc", "at": hex(ins.address)})
-            elif ins.size == 6 and data[off] == 0x0F:
+            elif ins.size == 6 and data[off] == 0x0F and 0x80 <= data[off + 1] <= 0x8F:
+                # 6 字节近条件跳 0F 8x rel32 → 90 E9 rel32（前补 1B NOP，保持长度 6B 且 RIP_next=off+6 不偏移）
                 hits.append({"offset": off, "old": data[off:off + 6].hex(),
-                             "new": "e9" + data[off + 2:off + 6].hex(),
+                             "new": "90e9" + data[off + 2:off + 6].hex(),
                              "kind": "jcc", "at": hex(ins.address)})
             prev_cn = False
             continue
         prev_cn = False
         if ins.mnemonic == "cmp" and len(ins.operands) == 2:
             try:
-                prev_cn = (ins.operands[1].imm == CN_LITTLE)
+                # capstone x86.X86_OP_IMM == 2；避免在非立即数操作数上误读 C union 的 imm 字段
+                prev_cn = (getattr(ins.operands[1], "type", None) == 2 and ins.operands[1].imm == CN_LITTLE)
             except Exception:
                 prev_cn = False
     return hits

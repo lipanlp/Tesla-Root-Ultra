@@ -169,7 +169,9 @@ def evaluate_device(raw: dict) -> dict:
         "detail": "MBR (FDisk_partition_scheme)" if is_mbr else f"当前为 {scheme_label}（{scheme_raw or '未知'}）",
     }
 
-    tail_ok = (total_sectors > 2 and size_aligned and target >= last_used
+    loc = payload_location(size, sector) if sector in SUPPORTED_BLOCK_SIZES and size > 0 else None
+    block_start_512 = (loc["block_offset"] // SECTOR_SIZE) if loc else target
+    tail_ok = (total_sectors > 2 and size_aligned and block_start_512 >= last_used
                and not raw.get("layout_unknown"))
     if tail_ok:
         check_tail = {"key": "tail", "label": "尾部未分配空间", "ok": True,
@@ -182,13 +184,15 @@ def evaluate_device(raw: dict) -> dict:
         elif raw.get("layout_unknown"):
             detail = "无法确认分区布局（缺少分区偏移信息），已拒绝写入"
         else:
-            detail = f"N-2 扇区已被分区占用（末尾空闲 {human_size(free_tail * SECTOR_SIZE)}）"
+            detail = f"N-2 所在逻辑块已被分区占用（末尾空闲 {human_size(free_tail * SECTOR_SIZE)}）"
         check_tail = {"key": "tail", "label": "尾部未分配空间", "ok": False, "detail": detail}
 
     checks = [check_ext, check_sec, check_mbr, check_tail]
+    if raw.get("offline"):
+        checks.append({"key": "offline", "label": "磁盘在线状态", "ok": False, "detail": "磁盘当前处于脱机状态"})
+    if raw.get("readonly"):
+        checks.append({"key": "readonly", "label": "磁盘可写状态", "ok": False, "detail": "磁盘当前为只读/写保护状态"})
     reasons = [f"{c['label']}：{c['detail']}" for c in checks if not c["ok"]]
-
-    loc = payload_location(size, sector) if sector in SUPPORTED_BLOCK_SIZES and size > 0 else None
 
     return {
         "id": raw["id"],
@@ -242,6 +246,10 @@ def win32_error_text(code) -> str:
 def diagnose_windows_error(code=None, stage: str = "") -> str:
     """按 Win32 错误码给出中文处理建议；stage=readback 时额外提示虚标容量。"""
     text = win32_error_text(code) if code is not None else "未知错误"
+    try:
+        code_int = int(code) if code is not None else None
+    except (TypeError, ValueError):
+        code_int = None
     hints = {
         5: "请右键以管理员身份运行，或确认 U 盘未被系统策略锁定。",
         19: "检查 U 盘侧面的写保护开关 / 读卡器锁，或换一个可写 U 盘。",
@@ -252,7 +260,7 @@ def diagnose_windows_error(code=None, stage: str = "") -> str:
         121: "U 盘无响应，换 USB 口或更换 U 盘。",
         1117: "U 盘可能损坏；若多次出现在 N-2 附近，多为虚标容量盘。",
     }
-    msg = text if not hints.get(code) else f"{text}。{hints[code]}"
+    msg = text if not hints.get(code_int) else f"{text}。{hints[code_int]}"
     if stage == "readback":
         msg += "。回读不一致也可能是 U 盘容量虚标（末尾区块实际不可写），建议更换 U 盘后重试。"
     return msg
@@ -381,6 +389,15 @@ def enumerate_linux() -> list[dict]:
         scheme_raw = {"dos": "FDisk_partition_scheme", "gpt": "GUID_partition_scheme"}.get(ptype, disk.get("pttype") or "")
         partitions: list[dict] = []
         mount_points: list[str] = []
+        layout_unknown = False
+
+        def _collect_mounts(node: dict) -> None:
+            mp = node.get("mountpoint") or ""
+            if mp:
+                mount_points.append(str(mp))
+            for sub in node.get("children", []) or []:
+                _collect_mounts(sub)
+
         for child in disk.get("children", []) or []:
             cname = child.get("kname") or child.get("name")
             try:
@@ -388,11 +405,10 @@ def enumerate_linux() -> list[dict]:
                 count = int(Path(f"/sys/class/block/{cname}/size").read_text().strip())
             except (OSError, ValueError):
                 start, count = 0, 0
+                layout_unknown = True
             if count > 0:
                 partitions.append({"offset": start * 512, "size": count * 512})
-            mount_point = child.get("mountpoint") or ""
-            if mount_point:
-                mount_points.append(str(mount_point))
+            _collect_mounts(child)
         raw = {
             "id": name,
             "node": str(disk.get("path") or f"/dev/{name}"),
@@ -405,6 +421,7 @@ def enumerate_linux() -> list[dict]:
             "sector_size": sector,
             "scheme_raw": scheme_raw,
             "partitions": partitions,
+            "layout_unknown": layout_unknown,
             "mounted": bool(mount_points),
             "mount_points": sorted(set(mount_points)),
         }
@@ -423,8 +440,9 @@ try {
   $out = @()
   foreach ($d in @(Get-Disk -ErrorAction Stop)) {
     $parts = @()
+    $partsErr = $false
     try {
-      foreach ($p in @(Get-Partition -DiskNumber ([int]$d.Number) -ErrorAction SilentlyContinue)) {
+      foreach ($p in @(Get-Partition -DiskNumber ([int]$d.Number) -ErrorAction Stop)) {
         $parts += [pscustomobject]@{
           offset = [int64]$p.Offset
           size   = [int64]$p.Size
@@ -432,17 +450,23 @@ try {
           type   = [string]$p.Type
         }
       }
-    } catch { }
+    } catch {
+      # 无分区时 Get-Partition 可能抛 No MSFT_Partition objects found；其余异常标为布局未知
+      if ($_.Exception.Message -notmatch 'No MSFT_Partition objects found') {
+        $partsErr = $true
+      }
+    }
     $out += [pscustomobject]@{
-      number     = [int]$d.Number
-      name       = [string]$d.FriendlyName
-      bus        = [string]$d.BusType
-      size       = [int64]$d.Size
-      sector     = [int]$d.LogicalSectorSize
-      scheme     = [string]$d.PartitionStyle
-      offline    = [bool]$d.IsOffline
-      readonly   = [bool]$d.IsReadOnly
-      partitions = $parts
+      number         = [int]$d.Number
+      name           = [string]$d.FriendlyName
+      bus            = [string]$d.BusType
+      size           = [int64]$d.Size
+      sector         = [int]$d.LogicalSectorSize
+      scheme         = [string]$d.PartitionStyle
+      offline        = [bool]$d.IsOffline
+      readonly       = [bool]$d.IsReadOnly
+      layout_unknown = [bool]$partsErr
+      partitions     = $parts
     }
   }
   $result = @{ ok = $true; disks = @($out) }
@@ -495,7 +519,15 @@ def parse_windows_disks(data) -> list[dict]:
     for disk in data:
         if not isinstance(disk, dict):
             continue
-        number = _to_int(disk.get("number"))
+        raw_num = disk.get("number")
+        if raw_num is None or isinstance(raw_num, bool):
+            continue
+        try:
+            number = int(raw_num)
+        except (TypeError, ValueError):
+            continue
+        if number < 0:
+            continue
         bus = str(disk.get("bus") or "")
         if bus.upper() != "USB":
             continue
@@ -504,7 +536,7 @@ def parse_windows_disks(data) -> list[dict]:
             raw_parts = [raw_parts]
         partitions: list[dict] = []
         mount_points: list[str] = []
-        layout_unknown = False
+        layout_unknown = bool(disk.get("layout_unknown"))
         if isinstance(raw_parts, list):
             for part in raw_parts:
                 if not isinstance(part, dict):
@@ -535,6 +567,8 @@ def parse_windows_disks(data) -> list[dict]:
             "scheme_raw": scheme_raw,
             "partitions": partitions,
             "layout_unknown": layout_unknown,
+            "offline": bool(disk.get("offline")),
+            "readonly": bool(disk.get("readonly")),
             "mounted": bool(mount_points),
             "mount_points": sorted(set(mount_points)),
         }
@@ -619,7 +653,7 @@ def load_backups(include_failed: bool = False) -> list[dict]:
         meta["id"] = meta.get("id") or meta_file.parent.name
         backup_name = meta.get("backup_file")
         if backup_name:
-            meta["original_file"] = str(BACKUP_ROOT / meta["id"] / Path(backup_name).name)
+            meta["original_file"] = str(meta_file.parent / Path(backup_name).name)
             meta["original_file_exists"] = Path(meta["original_file"]).exists()
         else:
             meta["original_file"] = None
@@ -754,8 +788,13 @@ def _run_windows_elevated(base: list[str], timeout: int):
         try:
             wait = kernel32.WaitForSingleObject(handle, int(max(1, timeout) * 1000))
             if wait == 0x00000102:  # WAIT_TIMEOUT
-                kernel32.TerminateProcess(handle, 1)
+                killed = kernel32.TerminateProcess(handle, 1)
+                if not killed:
+                    return 1, "等待管理员操作超时（后台提权进程可能仍在运行，请勿立即拔出 U 盘）"
                 return 1, "等待管理员操作超时"
+            if wait == 0xFFFFFFFF:  # WAIT_FAILED
+                err = ctypes.get_last_error()
+                return 1, f"等待管理员进程失败（WinError {err}）"
             code = wintypes.DWORD(0)
             if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
                 return 1, "无法读取管理员进程退出码"
@@ -790,7 +829,10 @@ def run_privileged_helper(args: list[str], timeout: int = 300):
 
     if sysname == "Darwin":
         cmdline = " ".join(shlex.quote(a) for a in base)
-        escaped = cmdline.replace("\\", "\\\\").replace('"', '\\"')
+        escaped = (cmdline.replace("\\", "\\\\")
+                   .replace('"', '\\"')
+                   .replace("\n", "\\n")
+                   .replace("\r", "\\r"))
         script = f'do shell script "{escaped}" with administrator privileges'
         try:
             proc = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=timeout)
@@ -813,6 +855,8 @@ def run_privileged_helper(args: list[str], timeout: int = 300):
             proc = subprocess.run(["pkexec", *base], capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             return 1, "请求管理员授权超时"
+        if proc.returncode == 126:
+            return 1, "已取消管理员授权"
         return proc.returncode, (proc.stderr or proc.stdout or "").strip()
 
     return 1, "写入需要管理员权限：请在终端执行 sudo python3 app.py 重新启动本工具"
@@ -838,6 +882,7 @@ def fat32_geometry(part_size: int):
     spc = 1
     while spc <= 64:
         fat_sz = 1
+        seen: set[int] = set()
         while True:
             data_sectors = part_size - _FAT_RESERVED - _FAT_NFATS * fat_sz
             if data_sectors <= 0:
@@ -847,6 +892,11 @@ def fat32_geometry(part_size: int):
             need = (need + SECTOR_SIZE - 1) // SECTOR_SIZE
             if need == fat_sz:
                 break
+            if need in seen:
+                # 边界值可能在 k 与 k+1 之间震荡，取较大值保证 FAT 表足以容纳全部簇
+                fat_sz = max(fat_sz, need)
+                break
+            seen.add(fat_sz)
             fat_sz = need
         data_start = _FAT_RESERVED + _FAT_NFATS * fat_sz
         clusters = (part_size - data_start) // spc

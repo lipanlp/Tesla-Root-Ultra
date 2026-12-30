@@ -2,6 +2,8 @@
 # 车机开机自动拉起：独立 sshd 2222 + 反向 SSH 隧道守护
 # 放在 /home/tesla/fixip.sh（/home 重启后保留），由 U 盘命令 "sh /home/tesla/fixip.sh" 触发
 # 密钥与 IP/MAC 在电脑端运行时注入。
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+export PATH
 RES=/tmp/rev_res.txt
 : > "$RES"
 log(){ echo "$@" >> "$RES"; }
@@ -61,6 +63,8 @@ chown -R tesla:tesla /home/tesla/.ssh
 
 cat > /home/tesla/revwatch.sh.new <<'EOF'
 #!/bin/sh
+PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+export PATH
 PIDFILE=/tmp/revwatch.pid
 if [ -f "$PIDFILE" ]; then
   P=$(cat "$PIDFILE" 2>/dev/null)
@@ -76,18 +80,19 @@ echo "=== revwatch start $(date) ===" >> "$LOG"
 while true; do
   mkdir -p /var/run/sshd
   chmod 755 /var/run/sshd 2>/dev/null
-  if ! /sbin/ss -lnt 2>/dev/null | grep -q ':2222 '; then
+  if ! ss -lnt 2>/dev/null | grep -q ':2222 '; then
     /usr/sbin/sshd -f "$CONF" -E /tmp/sshd_tesla.log >> "$LOG" 2>&1
   fi
-  # 优先用 ARP 表里电脑 MAC 对应的当前 IP，再试常见地址
+  # 优先用 IPv4 ARP 表里电脑 MAC 对应的当前 IP，避免误选 IPv6 fe80:: 链路本地地址
   CAND=""
-  IPMAC=$(ip neigh 2>/dev/null | awk '$5=="__PC_MAC__" {print $1}' | head -1)
+  IPMAC=$(ip -4 neigh 2>/dev/null | awk '$5=="__PC_MAC__" && $1 ~ /^[0-9.]+$/ {print $1}' | head -1)
   [ -n "$IPMAC" ] && CAND="$IPMAC "
   CAND="$CAND __PC_IPS__ 192.168.137.1"
   for H in $CAND; do
     [ -n "$H" ] || continue
     echo "$(date) try $H" >> "$LOG"
     "$SSH" -N -T -i "$KEY" -p __REV_PORT__ \
+      -o BatchMode=yes \
       -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
       -o PreferredAuthentications=publickey -o PubkeyAuthentication=yes \
       -o ConnectTimeout=4 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 \
@@ -106,12 +111,26 @@ chmod 755 /home/tesla/revwatch.sh.new
 chown tesla:tesla /home/tesla/revwatch.sh.new
 mv -f /home/tesla/revwatch.sh.new /home/tesla/revwatch.sh
 
-if [ -f /tmp/revwatch.pid ] && kill -0 "$(cat /tmp/revwatch.pid 2>/dev/null)" 2>/dev/null; then
-  log "watchdog already running pid=$(cat /tmp/revwatch.pid)"
-else
-  setsid /bin/sh /home/tesla/revwatch.sh >/home/tesla/revwatch.out 2>&1 </dev/null &
-  log "watchdog launched pid=$!"
+# 重跑 fixip.sh 时重启旧 revwatch（及其反向 ssh 子进程），确保新的 IP/MAC/端口/id_rev 立即生效
+if [ -f /tmp/revwatch.pid ]; then
+  OLD_PID=$(cat /tmp/revwatch.pid 2>/dev/null)
+  if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+    log "restarting watchdog old_pid=$OLD_PID"
+    kill "$OLD_PID" 2>/dev/null || true
+    for f in /proc/[0-9]*/cmdline; do
+      [ -r "$f" ] || continue
+      c=$(tr '\0' ' ' < "$f" 2>/dev/null || true)
+      case "$c" in *"ssh -N -T -i /home/tesla/.ssh/id_rev"*)
+        p=${f#/proc/}; p=${p%/cmdline}; kill "$p" 2>/dev/null || true ;;
+      esac
+    done
+    sleep 1
+    kill -9 "$OLD_PID" 2>/dev/null || true
+  fi
+  rm -f /tmp/revwatch.pid 2>/dev/null || true
 fi
+setsid /bin/sh /home/tesla/revwatch.sh >/home/tesla/revwatch.out 2>&1 </dev/null &
+log "watchdog launched pid=$!"
 sleep 1
 log "sshd2222=$(ss -lnt 2>/dev/null | grep ':2222 ' | head -1)"
 

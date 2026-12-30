@@ -455,7 +455,7 @@ class FileOpsTests(OpsTestBase):
         self.assertEqual(calls["raw"][0][0], "cat > '/home/tesla/notes.txt.trs_new'")
         self.assertEqual(calls["raw"][0][1], "new content 中文".encode("utf-8"))
         cmd = calls["ssh"][0]
-        self.assertIn("cp -a '/home/tesla/notes.txt' '/home/tesla/notes.txt.bak'", cmd)
+        self.assertIn("cp -Lp '/home/tesla/notes.txt' '/home/tesla/notes.txt.bak'", cmd)
         self.assertIn("cat '/home/tesla/notes.txt.trs_new' > '/home/tesla/notes.txt'", cmd)
         self.assertIn("__OK__", cmd)
         # 上传失败 → 返回错误

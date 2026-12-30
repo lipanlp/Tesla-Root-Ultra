@@ -325,7 +325,7 @@ def _state_noelon(d):
     n = int(d.get("n_stub") or 0)
     odin_done = True
     for _, base, _o, _n in ODIN_FILES:
-        cur, orig = d["no"].get(base, ("0", "0"))
+        cur, _orig = d["no"].get(base, ("0", "0"))
         if (cur or "0") in ("0", ""):
             odin_done = False
     if n >= 17 and odin_done:
@@ -373,7 +373,7 @@ def _apply_lib(gid):
         f = FILES[var]
         ens.append("[ -f %s ] || { cp -f %s %s && chmod 644 %s; }"
                    % (f["copy"], f["path"], f["copy"], f["copy"]))
-    ok, o, e = ssh_ok("; ".join(ens), timeout=180)
+    ok, o, e = ssh_ok(" && ".join(ens), timeout=180)
     steps.append({"step": "准备副本（%s）" % " / ".join(vars_), "ok": ok,
                   "detail": (o or e).strip()[:200]})
     if not ok:
@@ -488,7 +488,10 @@ def _revert_lib(gid):
         for _sv in svcs_using:
             ssh_ok("sv stop %s 2>/dev/null; sleep 1; echo stopped" % _sv, timeout=30)
         uok, udet = _sentry()._umount_all(f["path"])
-        ok, o, e = ssh_ok("rm -f %s; echo cleaned" % f["copy"], timeout=60)
+        if uok:
+            ok, o, e = ssh_ok("rm -f %s; echo cleaned" % f["copy"], timeout=60)
+        else:
+            ok, o, e = False, "", "卸载失败，保留副本以免产生已删 inode 挂载"
         steps.append({"step": "卸载并清理 %s" % var, "ok": uok and ok,
                       "detail": ("%s；%s" % (udet, (o or e).strip()))[:200]})
 
@@ -497,13 +500,21 @@ def _revert_lib(gid):
                           % (svc, svc), timeout=90)
         steps.append({"step": "重启 %s" % svc, "ok": ok, "detail": (o or e).strip()})
 
-    return {"ok": True, "msg": "已回滚「%s」" % TITLES[gid], "steps": steps}
+    all_ok = all(s["ok"] for s in steps)
+    return {"ok": all_ok,
+            "msg": ("已回滚「%s」" % TITLES[gid]) if all_ok else ("回滚「%s」未完全成功，请看明细" % TITLES[gid]),
+            "steps": steps}
 
 
 # ---------------------------------------------------------------- no-elon
 
 def _apply_noelon():
     steps = []
+    ok, o, e = ssh_ok("echo 0 > %s && cat %s" % (XPIN, XPIN), timeout=20)
+    steps.append({"step": "关闭 xpin", "ok": ok, "detail": (o or e).strip()})
+    if not ok:
+        return {"ok": False, "msg": "关闭 xpin 失败：%s" % e, "steps": steps}
+
     # 桩脚本：四行结构（echo 提示 + sleep 2147483647 挂住不退出）
     stub_lines = [
         "#!/bin/sh",
@@ -534,17 +545,23 @@ def _apply_noelon():
     ens = ["mkdir -p %s" % ODIN_W]
     for orig, base, old, new in ODIN_FILES:
         copy = "%s/%s" % (ODIN_W, base)
-        ens.append("cp -f %s %s && chmod 644 %s" % (orig, copy, copy))
-        ens.append("sed -i 's/%s/%s/' %s" % (old.replace(".", "\\."), new, copy))
-        ens.append("grep -c '%s' %s" % (new, copy))
-    ok, o, e = ssh_ok("; ".join(ens), timeout=120)
+        # 已 bind-mount 时 orig 与 copy 是同一 inode，直接 cp -f 会报 same file；先判断挂载
+        ens.append(
+            "(awk -v t=%s '$2==t' /proc/mounts | grep -q . || (cp -f %s %s && chmod 644 %s)) && "
+            "(grep -q '%s' %s || sed -i 's/%s/%s/' %s) && grep -c '%s' %s"
+            % (orig, orig, copy, copy, new, copy, old.replace(".", "\\."), new, copy, new, copy)
+        )
+    ok, o, e = ssh_ok(" && ".join(ens), timeout=120)
     steps.append({"step": "改写 odin 三个网络脚本", "ok": ok,
-                  "detail": (o or e).strip().splitlines()[-1][:80] if ok else (e or "")[:120]})
+                  "detail": (o or e).strip().splitlines()[-1][:80] if ok and (o or e).strip() else (e or "")[:120]})
 
     if ok:
-        mounts = " && ".join("mount --bind %s/%s %s" % (ODIN_W, b, orig)
-                             for orig, b, _o, _n in ODIN_FILES)
-        ok2, o2, e2 = ssh_ok(mounts + "; sv restart odin-engine 2>/dev/null; echo ok", timeout=90)
+        mounts = " && ".join(
+            "(awk -v t=%s '$2==t' /proc/mounts | grep -q . || mount --bind %s/%s %s)"
+            % (orig, ODIN_W, b, orig)
+            for orig, b, _o, _n in ODIN_FILES
+        )
+        ok2, o2, e2 = ssh_ok(mounts + " && (sv restart odin-engine 2>/dev/null || true)", timeout=90)
         steps.append({"step": "bind-mount odin 脚本并重启 odin-engine", "ok": ok2,
                       "detail": (o2 or e2).strip()[-120:]})
 
@@ -560,15 +577,25 @@ def _revert_noelon():
     steps = []
     svcs = " ".join(NOELON_SVCS)
     ok, o, e = ssh_ok("sh -c " + _q(
-        "for s in %s; do umount /etc/sv/$s/run 2>/dev/null; sv restart $s 2>/dev/null; done; echo done"
+        "for s in %s; do while awk -v t=/etc/sv/$s/run '$2==t' /proc/mounts | grep -q .; do "
+        "umount /etc/sv/$s/run 2>/dev/null || umount -l /etc/sv/$s/run 2>/dev/null || break; done; "
+        "sv restart $s 2>/dev/null; done; echo done"
         % svcs), timeout=180)
     steps.append({"step": "恢复 17 个服务（卸桩并重启）", "ok": ok, "detail": (o or e).strip()[-80:]})
-    cmds = ["umount %s 2>/dev/null" % orig for orig, _b, _o, _n in ODIN_FILES]
+    cmds = [
+        "while awk -v t=%s '$2==t' /proc/mounts | grep -q .; do "
+        "umount %s 2>/dev/null || umount -l %s 2>/dev/null || break; done"
+        % (orig, orig, orig)
+        for orig, _b, _o, _n in ODIN_FILES
+    ]
     cmds += ["rm -f %s/%s" % (ODIN_W, b) for _o2, b, _o, _n in ODIN_FILES]
     ok, o, e = ssh_ok("; ".join(cmds) + "; sv restart odin-engine 2>/dev/null; echo done",
                       timeout=120)
     steps.append({"step": "恢复 odin 三个脚本", "ok": ok, "detail": (o or e).strip()[-80:]})
-    return {"ok": True, "msg": "已恢复后台服务与 odin 脚本", "steps": steps}
+    all_ok = all(s["ok"] for s in steps)
+    return {"ok": all_ok,
+            "msg": "已恢复后台服务与 odin 脚本" if all_ok else "恢复后台服务/odin 未完全成功，请看明细",
+            "steps": steps}
 
 
 def _q(s):

@@ -28,7 +28,7 @@ ARCHES = ("amd64", "arm64", "arm", "386")
 KINDS = ("scripts", "full")
 SCRIPT_FILES = ("install.sh", "prepare-command.sh")
 
-VERSION_RE = re.compile(r"^[0-9.]+$")
+VERSION_RE = re.compile(r"^[0-9]+(\.[0-9]+)*$")
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$")
 KEY_RE = re.compile(r"^tskey-[A-Za-z0-9_-]+$")
 URL_RE = re.compile(r"^https?://")
@@ -217,7 +217,9 @@ def _list_contents(staging: Path) -> list[str]:
 
 def _tar_bundle(out_path: Path, staging: Path) -> None:
     root = staging / "tailscale-kit"
-    tmp = out_path.with_name(out_path.name + ".tmp")
+    fd, tmp_name = tempfile.mkstemp(prefix=out_path.name + ".", suffix=".tmp", dir=str(out_path.parent))
+    os.close(fd)
+    tmp = Path(tmp_name)
     try:
         with tarfile.open(tmp, "w:gz", format=tarfile.USTAR_FORMAT) as tf:
             tf.add(str(root), arcname="tailscale-kit", recursive=False)
@@ -234,19 +236,25 @@ def _tar_bundle(out_path: Path, staging: Path) -> None:
 
 def _safe_extract(tf: tarfile.TarFile, dest: Path) -> None:
     dest = dest.resolve()
+    safe_members = []
     for member in tf.getmembers():
+        if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+            raise KitError("安装包内包含不允许的链接或特殊文件：" + member.name)
         target = (dest / member.name).resolve()
         if target != dest and dest not in target.parents:
             raise KitError("安装包内包含非法路径：" + member.name)
+        safe_members.append(member)
     try:
-        tf.extractall(dest, filter="data")
+        tf.extractall(dest, members=safe_members, filter="data")
     except TypeError:  # Python < 3.12
-        tf.extractall(dest)
+        tf.extractall(dest, members=safe_members)
 
 
 def _download(url: str, dest: Path, emit, stage: str, pct0: int, pct1: int) -> None:
     """带进度回调下载；emit(stage, percent, line|None)。"""
-    part = dest.with_name(dest.name + ".part")
+    fd, part_name = tempfile.mkstemp(prefix=dest.name + ".", suffix=".part", dir=str(dest.parent))
+    os.close(fd)
+    part = Path(part_name)
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     last_pct = -1
     try:

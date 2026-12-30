@@ -740,8 +740,8 @@ def _zip_plan():
             return None, None, "zip 里找不到 %s" % name
         if e["flags"] & 0x08:
             return None, None, "%s 带 data descriptor 标志，未支持" % name
-        if e["method"] not in (0, 8):
-            return None, None, "%s 压缩方式 %d 未支持" % (name, e["method"])
+        if e["method"] != 8:
+            return None, None, "%s 压缩方式 %d 未支持（仅支持 deflate=8）" % (name, e["method"])
         lho, err = _read(ZIP, e["lho"], 30)
         if err:
             return None, None, "读 %s 本地头失败：%s" % (name, err)
@@ -787,7 +787,7 @@ def _keycheck(path=LIB, side=0):
     got = {}
     for line in body.splitlines():
         p = line.split()
-        if len(p) == 3 and p[0] == "K":
+        if len(p) == 3 and p[0] == "K" and p[1].isdigit():
             got[int(p[1])] = p[2].lower()
     lines, allok = [], True
     for off, _n, exp in keys:
@@ -824,19 +824,23 @@ def _apply(do_restart=True, side=2):
     size = int(st["SZ"])
     step("读取现状", True, "lib %d B / zip %d B" % (size, int(st["SZ2"])))
 
-    # 1) 清掉旧挂载层（只有真挂过才需要停 apviz）
+    # 1) 清掉旧挂载层（只有真挂过才需要停 apviz；必须 sv stop 而非 restart，否则 umount EBUSY）
     nl = int(st.get("MTA") or 0)
     nz = int(st.get("MTB") or 0)
     if nl or nz:
-        ok, det = _svc_restart(wait=2)          # 停 2 秒再清层
-        step("旧挂载在 → 停 apviz 清层", True, det)
+        ok, o, e = ssh_ok("sv stop %s 2>/dev/null; sleep 2; echo stopped" % SVC, timeout=30)
+        step("旧挂载在 → 停 apviz 清层", ok, (o or e).strip()[:120])
     nl2, hl, hz, cerr = _clear_layers()
     if cerr:
         step("清旧挂载", False, cerr)
+        if nl or nz:
+            _svc_restart(wait=2)
         return _fail(steps, "清旧挂载失败：%s" % cerr)
     step("清旧挂载", True, "剩余层 %d" % nl2)
     if hl != ORIG_LIB or hz != ORIG_ZIP:
         step("核对原版哈希", False, "lib %s / zip %s" % (hl[:16], hz[:16]))
+        if nl or nz:
+            _svc_restart(wait=2)
         return _fail(steps, "清完挂载后文件不是原版哈希（lib %s / zip %s）—— 车机上已被改过，"
                             "先手工核对，本工具不会盲改" % (hl[:16], hz[:16]))
     step("核对原版哈希", True, "lib / zip 都是原版")
@@ -888,16 +892,21 @@ def _apply(do_restart=True, side=2):
     if not ok:
         return _fail(steps, "在车机上复制副本失败：%s" % e)
 
+    def _cleanup_new():
+        ssh_ok("rm -f %s %s" % (NA, NZ), timeout=30)
+
     # 4) 一路 dd：28 处补丁 → 段表 + 代码页 → zip 4 条目
     pw = [(off, new) for _n, off, _old, new in _records()]
     ok, det = _run_dd(NA, pw)
     step("dd 写 %d 处补丁" % len(pw), ok, det)
     if not ok:
+        _cleanup_new()
         return _fail(steps, "写补丁失败：%s" % det)
 
     ok, det = _run_dd(NA, lib_w)
     step("dd 写段表 + 代码页", ok, det)
     if not ok:
+        _cleanup_new()
         return _fail(steps, "写段表/代码页失败：%s" % det)
 
     if side:
@@ -905,23 +914,27 @@ def _apply(do_restart=True, side=2):
         ok, det = _run_dd(NA, jw)
         step("dd 写路口鸟瞰 %d 块（side≥%d）" % (len(jw), side), ok, det)
         if not ok:
+            _cleanup_new()
             return _fail(steps, "写路口鸟瞰失败：%s" % det)
 
     ok, det = _run_dd(NZ, zw)
     step("dd 改 zip 4 个条目", ok, det)
     if not ok:
+        _cleanup_new()
         return _fail(steps, "改 zip 条目失败：%s" % det)
 
     # 5) 校验副本（还没挂上去，apviz 一直没停）
     ok, o, e = ssh_ok("echo N $(stat -c %%s %s) $(stat -c %%s %s)" % (NA, NZ), timeout=60)
     p = (o or "").split()
-    if len(p) < 3:
+    if len(p) < 3 or not p[1].isdigit() or not p[2].isdigit():
         step("校验副本尺寸", False, "取不到副本尺寸")
+        _cleanup_new()
         return _fail(steps, "取不到副本尺寸")
     lib_size, zip_size = int(p[1]), int(p[2])
     if lib_size != LIB_NEW_SIZE or zip_size != ZIP_NEW_SIZE:
         step("校验副本尺寸", False, "lib %d (期望 %d) / zip %d (期望 %d)"
              % (lib_size, LIB_NEW_SIZE, zip_size, ZIP_NEW_SIZE))
+        _cleanup_new()
         return _fail(steps, "副本尺寸不对：lib %d / zip %d（期望 %d / %d）"
                            % (lib_size, zip_size, LIB_NEW_SIZE, ZIP_NEW_SIZE))
     step("校验副本尺寸", True, "lib %d B / zip %d B" % (lib_size, zip_size))
@@ -929,14 +942,22 @@ def _apply(do_restart=True, side=2):
     kc_ok, kc_lines = _keycheck(NA, side)
     if not kc_ok:
         step("副本关键字节自检", False, "; ".join(kc_lines)[:180])
+        _cleanup_new()
         return _fail(steps, "副本关键字节自检没过（固件版本不对？）：%s" % "; ".join(kc_lines)[:200])
     step("副本关键字节自检", True, "%d/%d 与参考一致%s" % (len(kc_lines), len(kc_lines), "（含路口鸟瞰 side≥%d）" % side if side else ""))
 
-    # 6) 换挂载：apviz 唯一停着的一段
+    # 6) 关 xpin + 换挂载：apviz 唯一停着的一段
+    ok, o, e = ssh_ok("echo 0 > %s && cat %s" % (XPIN, XPIN), timeout=20)
+    step("关闭 xpin", ok, (o or e).strip()[:120])
+    if not ok:
+        _cleanup_new()
+        return _fail(steps, "关闭 xpin 失败：%s" % e)
+
     ok, o, e = ssh_ok("mv -f %s %s && mv -f %s %s && chmod 644 %s %s && echo MOVED"
                       % (NA, CA, NZ, CZ, CA, CZ), timeout=120)
     step("落位（mv 到 .patch）", ok and "MOVED" in (o or ""), (o or e).strip()[:120])
     if not ok:
+        _cleanup_new()
         return _fail(steps, "落位失败：%s" % e)
 
     ok, o, e = ssh_ok("sv stop %s 2>/dev/null; sleep 2; "
@@ -944,9 +965,11 @@ def _apply(do_restart=True, side=2):
                       "mount --bind %s %s && echo MOUNTED"
                       % (SVC, CA, LIB, LIB, CZ, ZIP), timeout=120)
     step("停 apviz → bind-mount", ok and "MOUNTED" in (o or ""), (o or e).strip()[:120])
-    if not ok:
-        _svc_restart(wait=3)        # 挂载挂了也要把 apviz 拉回来，别让画面空着
-        return _fail(steps, "bind-mount 失败（已重新拉起 apviz）：%s" % e)
+    if not (ok and "MOUNTED" in (o or "")):
+        # 避免 LIB 挂成功但 ZIP 失败导致半套状态：回退清理挂载再拉起 apviz
+        _clear_layers()
+        _svc_restart(wait=3)
+        return _fail(steps, "bind-mount 失败（已回退并重新拉起 apviz）：%s" % e)
 
     if do_restart:
         ok, det = _svc_restart(wait=6)

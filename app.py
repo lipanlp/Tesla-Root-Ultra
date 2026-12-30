@@ -34,13 +34,16 @@ import runtime_paths as rpaths
 
 ROOT = rpaths.BUNDLE_ROOT                       # 只读资源根（ui / car / rootssh）
 UI_INDEX = ROOT / "ui" / "index.html"
-KIT_DIR = rpaths.writable_kit_dir(ROOT / "car")  # 源码=仓库 car/；冻结包=用户数据目录下可写的 car/（离线包写 dist/）
+# 冻结模式以 --helper 提权运行时不能往用户数据目录写 root 属主文件
+KIT_DIR = (ROOT / "car") if sys.argv[1:2] == ["--helper"] else rpaths.writable_kit_dir(ROOT / "car")
 EXPORTS_DIR = rpaths.data_root() / "exports"    # 可写：离线镜像导出目录
 OPS_LOCK = threading.Lock()
+_LOCATE_LOCK = threading.Lock()
 VERBOSE = False
 BACKUP_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 BUNDLE_LOCK = threading.Lock()
 BUNDLE_JOBS: dict[str, dict] = {}
+IMAGE_BUILDING = False
 APP_TOKEN_HEADER = "X-Tesla-Root-Token"
 API_TOKEN = secrets.token_urlsafe(24)
 
@@ -53,7 +56,7 @@ def build_state() -> dict:
     return {
         "ok": True,
         "app": {
-            "name": "Tesla Root Suite",
+            "name": "Tesla Root Ultra",
             "version": "1.1.6",
             "repo": "",
         },
@@ -136,11 +139,20 @@ def api_preview(body: dict):
     }
 
 
-def _finish_op(op_dir: Path, meta: dict) -> None:
+def _finish_op(op_dir: Path, meta: dict) -> bool:
+    tmp = op_dir / f"meta.{uuid.uuid4().hex[:8]}.tmp"
     try:
-        (op_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    except OSError:
-        pass
+        tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, op_dir / "meta.json")
+        return True
+    except OSError as exc:
+        sys.stderr.write(f"[warn] 写入 {op_dir / 'meta.json'} 失败：{exc}\n")
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        return False
 
 
 def api_write(body: dict):
@@ -242,7 +254,10 @@ def api_write(body: dict):
                 # 否则下一次写入会把当前 N-2（负载）当成 original_sector.bin 备份。
                 meta["status"] = "needs_restore"
                 if not meta.get("original_sha256") and backup_file.exists():
-                    meta["original_sha256"] = hashlib.sha256(backup_file.read_bytes()).hexdigest()
+                    try:
+                        meta["original_sha256"] = hashlib.sha256(backup_file.read_bytes()).hexdigest()
+                    except OSError:
+                        pass
         _finish_op(op_dir, meta)
 
         if ok:
@@ -261,34 +276,34 @@ def api_restore(body: dict):
     if not BACKUP_ID_RE.match(backup_id) or ".." in backup_id:
         return 400, {"ok": False, "error": "备份标识无效"}
 
-    op_dir = core.BACKUP_ROOT / backup_id
-    meta = core.read_json_file(op_dir / "meta.json")
-    if not meta:
-        return 404, {"ok": False, "error": "未找到该备份记录"}
-    if meta.get("status") not in ("written", "needs_restore"):
-        return 400, {"ok": False, "error": f"该备份当前状态为「{meta.get('status')}」，无需恢复"}
-    original_file = op_dir / "original_sector.bin"
-    if not original_file.exists():
-        return 400, {"ok": False, "error": "备份文件 original_sector.bin 不存在，无法恢复"}
-
-    meta_device = meta.get("device") or {}
-    try:
-        devices = core.enumerate_devices()
-    except Exception as exc:  # noqa: BLE001
-        return 500, {"ok": False, "error": f"刷新设备失败：{exc}"}
-    device = next((d for d in devices if d["id"] == device_id), None)
-    if device is None:
-        return 404, {"ok": False, "error": "未找到所选设备，请刷新设备列表后重试"}
-    if not device["eligible"]:
-        return 400, {"ok": False, "error": "设备未通过预检：" + "；".join(device["reasons"])}
-    if (device["total_sectors"] != meta_device.get("total_sectors")
-            or device["target_sector"] != meta.get("sector")
-            or (device.get("name") or "") != (meta_device.get("name") or "")):
-        return 400, {"ok": False, "error": "所选设备与备份记录不匹配（整盘扇区数 / 目标扇区 / 设备名不一致）"}
-
     if not OPS_LOCK.acquire(blocking=False):
         return 409, {"ok": False, "error": "已有写入或恢复操作正在进行，请稍候"}
     try:
+        op_dir = core.BACKUP_ROOT / backup_id
+        meta = core.read_json_file(op_dir / "meta.json")
+        if not meta:
+            return 404, {"ok": False, "error": "未找到该备份记录"}
+        if meta.get("status") not in ("written", "needs_restore"):
+            return 400, {"ok": False, "error": f"该备份当前状态为「{meta.get('status')}」，无需恢复"}
+        original_file = op_dir / "original_sector.bin"
+        if not original_file.exists():
+            return 400, {"ok": False, "error": "备份文件 original_sector.bin 不存在，无法恢复"}
+
+        meta_device = meta.get("device") or {}
+        try:
+            devices = core.enumerate_devices()
+        except Exception as exc:  # noqa: BLE001
+            return 500, {"ok": False, "error": f"刷新设备失败：{exc}"}
+        device = next((d for d in devices if d["id"] == device_id), None)
+        if device is None:
+            return 404, {"ok": False, "error": "未找到所选设备，请刷新设备列表后重试"}
+        if not device["eligible"]:
+            return 400, {"ok": False, "error": "设备未通过预检：" + "；".join(device["reasons"])}
+        if (device["total_sectors"] != meta_device.get("total_sectors")
+                or device["target_sector"] != meta.get("sector")
+                or (device.get("name") or "") != (meta_device.get("name") or "")):
+            return 400, {"ok": False, "error": "所选设备与备份记录不匹配（整盘扇区数 / 目标扇区 / 设备名不一致）"}
+
         result_file = op_dir / f"restore_{uuid.uuid4().hex[:8]}.json"
         args = [
             "restore",
@@ -330,7 +345,15 @@ def api_unmount(body: dict):
         if device is None:
             return 404, {"ok": False, "error": "未找到该设备，请刷新设备列表"}
         if platform.system() == "Darwin":
-            proc = subprocess.run(["diskutil", "unmountDisk", device["node"]], capture_output=True, text=True, timeout=40)
+            try:
+                proc = subprocess.run(
+                    ["diskutil", "unmountDisk", device["node"]],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=40,
+                )
+            except subprocess.TimeoutExpired:
+                return 500, {"ok": False, "error": "卸载超时（40 秒），请关闭占用该 U 盘的程序后重试"}
+            except OSError as exc:
+                return 500, {"ok": False, "error": f"执行 diskutil 失败：{exc}"}
             if proc.returncode == 0:
                 return 200, {"ok": True, "message": "已卸载该磁盘上的所有卷"}
             message = (proc.stderr or proc.stdout or "").strip() or "卸载失败"
@@ -391,31 +414,37 @@ def api_tailscale_prepare(body: dict):
 
 def _run_bundle_job(job: dict) -> None:
     def progress(stage, percent=None, line=None):
-        job["stage"] = stage
-        if percent is not None:
-            job["percent"] = max(0, min(100, int(percent)))
-        if line:
-            job["logs"].append(line)
-            if len(job["logs"]) > 80:
-                job["logs"] = job["logs"][-80:]
+        with BUNDLE_LOCK:
+            job["stage"] = stage
+            if percent is not None:
+                job["percent"] = max(0, min(100, int(percent)))
+            if line:
+                job["logs"].append(line)
+                if len(job["logs"]) > 80:
+                    job["logs"] = job["logs"][-80:]
 
     try:
         result = kit.build_bundle(KIT_DIR, job["kind"], arch=job["arch"], version=job["version"], progress=progress)
-        job["result"] = result
-        job["state"] = "done"
-        job["stage"] = "完成"
-        job["percent"] = 100
+        with BUNDLE_LOCK:
+            job["result"] = result
+            job["stage"] = "完成"
+            job["percent"] = 100
+            job["state"] = "done"
     except kit.KitError as exc:
-        job["state"] = "error"
-        job["error"] = str(exc)
-        job["logs"].append("错误：" + str(exc))
+        with BUNDLE_LOCK:
+            job["error"] = str(exc)
+            job["logs"].append("错误：" + str(exc))
+            job["state"] = "error"
     except Exception as exc:  # noqa: BLE001
         traceback.print_exc()
-        job["state"] = "error"
-        job["error"] = f"内部错误：{exc}"
-        job["logs"].append("错误：" + job["error"])
+        err = f"内部错误：{exc}"
+        with BUNDLE_LOCK:
+            job["error"] = err
+            job["logs"].append("错误：" + err)
+            job["state"] = "error"
     finally:
-        job["finished_at"] = time.time()
+        with BUNDLE_LOCK:
+            job["finished_at"] = time.time()
 
 
 def api_tailscale_bundle(body: dict):
@@ -423,9 +452,11 @@ def api_tailscale_bundle(body: dict):
         spec = kit.validate_bundle_request(body.get("kind"), body.get("arch"), body.get("version"))
     except kit.KitError as exc:
         return 400, {"ok": False, "error": str(exc)}
-    with BUNDLE_LOCK:
-        if any(j["state"] == "running" for j in BUNDLE_JOBS.values()):
-            return 409, {"ok": False, "error": "已有打包任务在进行，请稍候"}
+    if not BUNDLE_LOCK.acquire(blocking=False):
+        return 409, {"ok": False, "error": "已有打包或镜像任务在进行，请稍候"}
+    try:
+        if IMAGE_BUILDING or any(j["state"] == "running" for j in BUNDLE_JOBS.values()):
+            return 409, {"ok": False, "error": "已有打包或镜像任务在进行，请稍候"}
         if len(BUNDLE_JOBS) > 12:
             finished = sorted((j for j in BUNDLE_JOBS.values() if j["state"] != "running"),
                               key=lambda j: j.get("started_at", 0))
@@ -437,15 +468,19 @@ def api_tailscale_bundle(body: dict):
             "result": None, "error": None, "started_at": time.time(), "finished_at": None,
         }
         BUNDLE_JOBS[job["id"]] = job
+        pub = _bundle_job_public(job)
+    finally:
+        BUNDLE_LOCK.release()
     threading.Thread(target=_run_bundle_job, args=(job,), daemon=True).start()
-    return 200, {"ok": True, "job": _bundle_job_public(job)}
+    return 200, {"ok": True, "job": pub}
 
 
 def api_tailscale_job_status(job_id: str) -> dict:
-    job = BUNDLE_JOBS.get(str(job_id or ""))
-    if not job:
-        return {"ok": False, "error": "任务不存在或已过期"}
-    return {"ok": True, "job": _bundle_job_public(job)}
+    with BUNDLE_LOCK:
+        job = BUNDLE_JOBS.get(str(job_id or ""))
+        if not job:
+            return {"ok": False, "error": "任务不存在或已过期"}
+        return {"ok": True, "job": _bundle_job_public(job)}
 
 
 def api_tailscale_reveal(body: dict):
@@ -456,20 +491,29 @@ def api_tailscale_reveal(body: dict):
         return 500, {"ok": False, "error": f"无法创建目录：{exc}"}
     target = body.get("path")
     if target:
-        candidate = Path(str(target)).resolve()
+        raw = Path(str(target))
+        candidate = (raw if raw.is_absolute() else (dist / raw)).resolve()
         if candidate != dist and dist not in candidate.parents:
             return 400, {"ok": False, "error": "只允许打开 car/dist 目录内的文件"}
         target_path = candidate if candidate.is_dir() else candidate.parent
+        if not target_path.exists():
+            return 404, {"ok": False, "error": "目标文件或目录不存在"}
     else:
         target_path = dist
     try:
         sysname = platform.system()
         if sysname == "Darwin":
-            subprocess.Popen(["open", str(target_path)])
+            proc = subprocess.Popen(["open", str(target_path)])
+            threading.Thread(target=proc.wait, daemon=True).start()
         elif sysname == "Windows":
-            subprocess.Popen(["explorer", str(target_path)])
+            if hasattr(os, "startfile"):
+                os.startfile(str(target_path))  # type: ignore[attr-defined]
+            else:
+                proc = subprocess.Popen(["explorer", str(target_path)])
+                threading.Thread(target=proc.wait, daemon=True).start()
         else:
-            subprocess.Popen(["xdg-open", str(target_path)])
+            proc = subprocess.Popen(["xdg-open", str(target_path)])
+            threading.Thread(target=proc.wait, daemon=True).start()
     except OSError as exc:
         return 500, {"ok": False, "error": f"无法打开文件夹：{exc}"}
     return 200, {"ok": True, "path": str(target_path), "message": "已打开文件夹"}
@@ -536,6 +580,11 @@ def api_rootssh_make_usb(body: dict):
         return 400, {"ok": False, "error": "触发命令不合法：" + cmd_err}
     payload, layout = core.build_payload(trigger)
 
+    # 先检查是否已有并发写盘/补丁任务占锁，避免 409 时误轮换密钥并中断现有隧道
+    if OPS_LOCK.locked():
+        return 409, {"ok": False, "error": "已有写入或恢复操作正在进行，请稍候"}
+
+    was_running = rsk.rev_running()
     # 重新制作 U 盘：新触发会让车机重新下载 fixip.sh，所以可以安全轮换 id_rev
     started = rsk.service_start([ip], nic.get("mac", ""), bind_host=ip, fresh_keys=True)
     if not started.get("ok"):
@@ -546,11 +595,12 @@ def api_rootssh_make_usb(body: dict):
         written = dict(written)
         written.setdefault("error", "写入 U 盘失败")
         written["services_started"] = True
-        try:
-            rsk.service_stop()
-            written["services_stopped"] = True
-        except Exception:  # noqa: BLE001
-            written["services_stopped"] = False
+        if not was_running:
+            try:
+                rsk.service_stop()
+                written["services_stopped"] = True
+            except Exception:  # noqa: BLE001
+                written["services_stopped"] = False
         written["trigger"] = trigger
         written["start"] = started
         return code if code >= 400 else 500, written
@@ -774,8 +824,15 @@ def api_image_build(body: dict):
             return 400, {"ok": False, "error": "文件名只能包含字母、数字、下划线、点和连字符，并以 .img 结尾"}
     else:
         name = f"tesla-root-{plan['size_mb']}mb-{datetime.now():%Y%m%d-%H%M%S}.img"
+    global IMAGE_BUILDING
     if not BUNDLE_LOCK.acquire(blocking=False):
         return 409, {"ok": False, "error": "已有打包或镜像任务正在进行，请稍候"}
+    try:
+        if IMAGE_BUILDING or any(j["state"] == "running" for j in BUNDLE_JOBS.values()):
+            return 409, {"ok": False, "error": "已有打包或镜像任务正在进行，请稍候"}
+        IMAGE_BUILDING = True
+    finally:
+        BUNDLE_LOCK.release()
     try:
         out_dir = EXPORTS_DIR
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -793,7 +850,8 @@ def api_image_build(body: dict):
         res["sha256_file_hint"] = "用 shasum -a 256 / certutil -hashfile 校验整文件；payload_sha256 仅覆盖 N-2 的 512 字节载荷"
         return 200, res
     finally:
-        BUNDLE_LOCK.release()
+        with BUNDLE_LOCK:
+            IMAGE_BUILDING = False
 
 
 # --------------------------------------------------------------------------- #
@@ -889,16 +947,24 @@ def api_patches_sentry_locate(body: dict):
         return _patch_error(exc)
     bin_path = body.get("bin")
     if bin_path:
-        if not isinstance(bin_path, str) or not Path(bin_path).is_file():
+        if not isinstance(bin_path, str):
+            return 400, {"ok": False, "error": "指定的本地二进制路径无效"}
+        cand = Path(bin_path).expanduser().resolve()
+        import tempfile as _tf
+        allowed_roots = (Path(_tf.gettempdir()).resolve(), rpaths.data_root().resolve(), ROOT.resolve())
+        if not any(cand == r or r in cand.parents for r in allowed_roots):
+            return 400, {"ok": False, "error": "指定的本地二进制不存在或不在允许的目录内"}
+        if not cand.is_file():
             return 400, {"ok": False, "error": "指定的本地二进制不存在"}
-        res = mcu_sentry.locate(bin_path)
-        res["local_bin"] = bin_path
+        res = mcu_sentry.locate(str(cand))
+        res["local_bin"] = str(cand)
     else:
-        pulled = mcu_sentry.pull_bin(transport=target)
-        if not pulled.get("ok"):
-            return 400, _patch_result(pulled, "sentry", target)
-        res = mcu_sentry.locate(pulled["path"])
-        res["local_bin"] = pulled["path"]
+        with _LOCATE_LOCK:
+            pulled = mcu_sentry.pull_bin(transport=target)
+            if not pulled.get("ok"):
+                return 400, _patch_result(pulled, "sentry", target)
+            res = mcu_sentry.locate(pulled["path"])
+            res["local_bin"] = pulled["path"]
     return (200 if res.get("ok") else 400), _patch_result(res, "sentry", target)
 
 
@@ -1116,6 +1182,8 @@ class Handler(BaseHTTPRequestHandler):
         """只接受经 127.0.0.1 / localhost 访问且同源的请求（防 DNS rebinding / 跨站）。"""
         port = self.server.server_address[1]
         allowed = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        if port == 80:
+            allowed.update({"127.0.0.1", "localhost"})
         host = (self.headers.get("Host") or "").strip().lower()
         if host not in allowed:
             return False
@@ -1132,31 +1200,44 @@ class Handler(BaseHTTPRequestHandler):
         return secrets.compare_digest(given.encode("utf-8", "replace"), API_TOKEN.encode("utf-8"))
 
     def _send(self, code: int, body: bytes, content_type: str):
-        self.send_response(code)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
         try:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
             self.wfile.write(body)
-        except (BrokenPipeError, ConnectionResetError):
+        except ConnectionError:
             pass
 
     def _json(self, code: int, obj: dict):
         self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
-    def _read_json(self) -> dict:
+    def _read_json(self) -> tuple[dict | None, int, str]:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None or raw_len.strip() == "":
+            return {}, 200, ""
         try:
-            length = int(self.headers.get("Content-Length") or 0)
+            length = int(raw_len)
         except ValueError:
-            length = 0
-        if length <= 0 or length > 25_000_000:
-            return {}
+            return None, 400, "无效的 Content-Length"
+        if length < 0:
+            return None, 400, "无效的 Content-Length"
+        if length == 0:
+            return {}, 200, ""
+        if length > 25_000_000:
+            return None, 413, "请求体过大（上限 25MB）"
+        data = self.rfile.read(length)
+        if len(data) < length:
+            return None, 400, "请求体不完整"
         try:
-            return json.loads(self.rfile.read(length).decode("utf-8") or "{}")
-        except Exception:
-            return {}
+            parsed = json.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None, 400, "请求体不是合法的 JSON"
+        if not isinstance(parsed, dict):
+            return None, 400, "请求体必须是 JSON 对象"
+        return parsed, 200, ""
 
     def do_GET(self):  # noqa: N802
         path = urlparse(self.path).path
@@ -1221,31 +1302,36 @@ class Handler(BaseHTTPRequestHandler):
         handler = ROUTES.get(path)
         if handler is None:
             return self._json(404, {"ok": False, "error": "not found"})
-        body = self._read_json()
+        body, err_code, err_msg = self._read_json()
+        if body is None:
+            return self._json(err_code, {"ok": False, "error": err_msg})
         try:
             code, obj = handler(body)
+            self._json(code, obj)
         except Exception as exc:  # noqa: BLE001
             traceback.print_exc()
-            code, obj = 500, {"ok": False, "error": f"内部错误：{exc}"}
-        self._json(code, obj)
+            self._json(500, {"ok": False, "error": f"内部错误：{exc}"})
 
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # Windows 上 SO_REUSEADDR 允许双进程同时监听同一端口，导致请求错乱与令牌校验失败
+    allow_reuse_address = platform.system() != "Windows"
 
 
 def find_port(preferred: int) -> int:
     """从 preferred 开始找第一个可绑定的回环端口。
 
-    探测 socket 必须设 SO_REUSEADDR：旧进程刚退出时 8686 上常有 TIME_WAIT 连接，
-    不设的话 bind 会失败并被误判为「端口被占用」而顺延到 8687（服务端本身是
-    allow_reuse_address=True，可以正常绑回 8686）。
+    非 Windows 平台探测 socket 设 SO_REUSEADDR：旧进程刚退出时 8686 上常有 TIME_WAIT 连接，
+    不设的话 bind 会失败并被误判为「端口被占用」而顺延到 8687。
     """
-    for port in range(preferred, preferred + 20):
+    use_reuse = platform.system() != "Windows"
+    start = max(1, int(preferred))
+    for port in range(start, min(start + 20, 65536)):
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if use_reuse:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 sock.bind(("127.0.0.1", port))
             return port
         except OSError:
@@ -1265,7 +1351,7 @@ def page_url(port: int, view: str = "usb") -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Tesla Root Suite local UI")
+    parser = argparse.ArgumentParser(description="Tesla Root Ultra local UI")
     parser.add_argument("--port", type=int, default=8686)
     parser.add_argument(
         "--view", choices=tuple(VIEW_LABELS), default="usb",
@@ -1295,7 +1381,7 @@ def main(argv=None) -> int:
     url = page_url(server.server_address[1], args.view)
 
     print("=" * 62)
-    print("  Tesla Root Suite · U 盘 Root / Root SSH / 车机补丁")
+    print("  Tesla Root Ultra · U 盘 Root / Root SSH / 车机补丁")
     print(f"  界面地址 : {url}")
     print(f"  默认标签 : {VIEW_LABELS[args.view]}")
     print(f"  运行平台 : {core.platform_label()}")

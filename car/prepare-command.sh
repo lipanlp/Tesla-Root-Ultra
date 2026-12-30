@@ -41,6 +41,17 @@ if [ -z "$URL" ] || [ -z "$KEY" ]; then
 	usage; exit 2
 fi
 
+NL=$(printf '\n_')
+NL=${NL%_}
+CR=$(printf '\r')
+TAB=$(printf '\t')
+for _arg in "$URL" "$KEY" "$HOST"; do
+	case "$_arg" in
+		*"$NL"*|*"$CR"*|*"$TAB"*)
+			echo "错误：参数不能包含换行、回车或制表符" >&2; exit 2 ;;
+	esac
+done
+
 case "$URL" in
 	https://*|http://*) ;;
 	*) echo "错误：URL 必须以 https:// 或 http:// 开头" >&2; exit 2 ;;

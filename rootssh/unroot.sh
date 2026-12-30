@@ -23,13 +23,15 @@
 #   测试专用（真车不要传）：--root DIR 把文件系统路径前缀成 DIR、--mounts FILE 指定假的 /proc/mounts；
 #   设了 --root 后不会扫描 /proc 杀进程。
 set -u
+PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH
 
 APPLY=0
 KEEP_TAILSCALE=0
 R="${TESLA_UNROOT_ROOT:-}"
 MOUNTS_FILE="${TESLA_UNROOT_MOUNTS:-${R}/proc/mounts}"
+MOUNTINFO_FILE="${R}/proc/self/mountinfo"
 TS_EXTRA_DIR=""
-SELF="$0"
 
 usage() { sed -n '2,28p' "$0" 2>/dev/null; }
 
@@ -37,9 +39,9 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --apply) APPLY=1 ;;
     --keep-tailscale) KEEP_TAILSCALE=1 ;;
-    --tailscale-dir) shift; TS_EXTRA_DIR="${1:-}" ;;
-    --root) shift; R="${1:-}"; MOUNTS_FILE="${R}/proc/mounts" ;;
-    --mounts) shift; MOUNTS_FILE="${1:-}" ;;
+    --tailscale-dir) [ $# -ge 2 ] || { echo "缺少参数：$1" >&2; exit 2; }; shift; TS_EXTRA_DIR="$1" ;;
+    --root) [ $# -ge 2 ] || { echo "缺少参数：$1" >&2; exit 2; }; shift; R="$1"; MOUNTS_FILE="${R}/proc/mounts"; MOUNTINFO_FILE="${R}/proc/self/mountinfo" ;;
+    --mounts) [ $# -ge 2 ] || { echo "缺少参数：$1" >&2; exit 2; }; shift; MOUNTS_FILE="$1" ;;
     -h|--help) usage; exit 0 ;;
     *) echo "未知参数：${1}（--help 看用法）" >&2; exit 2 ;;
   esac
@@ -47,6 +49,9 @@ while [ $# -gt 0 ]; do
 done
 # 去掉 --root 末尾的 /
 while [ "${R%/}" != "$R" ]; do R="${R%/}"; done
+
+# --apply 模式下忽略 SIGHUP，防止交互式跑在 SSH 隧道里时杀掉 sshd_tesla 导致脚本中途被中断
+[ "$APPLY" = 1 ] && trap '' HUP
 
 # 只读检查（不加 --apply）不需要 root：只读 /proc/mounts 与 crontab -l，不改任何东西
 if [ "$APPLY" = 1 ] && [ -z "$R" ] && [ "$(id -u 2>/dev/null || echo 1)" != "0" ]; then
@@ -76,6 +81,16 @@ do_cmd() {
 
 # ── 1. 找出补丁引擎的 bind-mount 挂载点 ────────────────────────────────────────
 our_mounts() {
+  # 真实 Linux 上 /proc/mounts 第 1 列是底层块设备而不是 bind-mount 源路径；
+  # 优先读取 /proc/self/mountinfo（第 4 列为 bind 源路径，第 5 列为挂载点）以准确捕获 no_elon 等动态挂载。
+  if [ -z "${TESLA_UNROOT_MOUNTS:-}" ] && [ -r "$MOUNTINFO_FILE" ]; then
+    while read -r _id _pid _dev mroot mnt _rest; do
+      case "$mroot" in
+        /var/car-menu/*|/var/lib/mcu-root-utils/no_elon/*|/tmp/QtCarServer.patched|/tmp/hl_run.patched)
+          echo "$mnt"; continue ;;
+      esac
+    done < "$MOUNTINFO_FILE"
+  fi
   [ -r "$MOUNTS_FILE" ] || return 0
   while read -r src mnt rest; do
     case "$src" in
@@ -165,23 +180,27 @@ echo "[5/7] Tailscale kit"
 if [ "$KEEP_TAILSCALE" = 1 ]; then
   echo "  --keep-tailscale：跳过卸载"
 else
-  TS_DIRS="$TS_EXTRA_DIR $R/var/lib/tailscale-kit $R/var/opt/tailscale-kit $R/data/tailscale-kit $R/opt/tailscale-kit $R/home/tailscale-kit $R/var/tailscale-kit $R/root/.tailscale-kit"
+  set -- "$TS_EXTRA_DIR" "$R/var/lib/tailscale-kit" "$R/var/opt/tailscale-kit" "$R/data/tailscale-kit" "$R/opt/tailscale-kit" "$R/home/tailscale-kit" "$R/var/tailscale-kit" "$R/root/.tailscale-kit"
   found_ts=0
-  for d in $TS_DIRS; do
+  for d in "$@"; do
     [ -n "$d" ] || continue
     [ -d "$d/bin" ] && [ -f "$d/config.env" ] || continue
     found_ts=$((found_ts+1))
     say "  发现 Tailscale kit：$d"
     do_cmd sh "$d/bin/stop-tailscaled.sh"
     if [ -f "$R/etc/systemd/system/tailscale-kit.service" ]; then
+      command -v systemctl >/dev/null 2>&1 && do_cmd systemctl stop tailscale-kit.service
       do_cmd rm -f "$R/etc/systemd/system/tailscale-kit.service"
       command -v systemctl >/dev/null 2>&1 && do_cmd systemctl daemon-reload
     fi
     if [ -f "$R/etc/rc.local" ] && grep -q '# tailscale-kit' "$R/etc/rc.local" 2>/dev/null; then
       say "  从 /etc/rc.local 去掉 # tailscale-kit 行"
       if [ "$APPLY" = 1 ]; then
-        grep -v '# tailscale-kit' "$R/etc/rc.local" > "$R/etc/rc.local.unroot.$$" 2>/dev/null \
-          && cat "$R/etc/rc.local.unroot.$$" > "$R/etc/rc.local" 2>/dev/null || true
+        _grc=0
+        grep -v '# tailscale-kit' "$R/etc/rc.local" > "$R/etc/rc.local.unroot.$$" 2>/dev/null || _grc=$?
+        if [ "$_grc" -le 1 ]; then
+          cat "$R/etc/rc.local.unroot.$$" > "$R/etc/rc.local" 2>/dev/null || true
+        fi
         rm -f "$R/etc/rc.local.unroot.$$" 2>/dev/null || true
       fi
     fi
@@ -197,6 +216,11 @@ else
       fi
     fi
     do_rm "$R/etc/local.d/tailscale-kit.start"
+    if [ "$APPLY" = 1 ] && [ -z "$R" ] && [ -r /proc/mounts ]; then
+      while grep -q " $d/bin " /proc/mounts 2>/dev/null; do
+        umount "$d/bin" 2>/dev/null || umount -l "$d/bin" 2>/dev/null || break
+      done
+    fi
     do_rm "$d"
   done
   [ "$found_ts" = 0 ] && echo "  （没有发现 tailscale-kit 安装目录）"
@@ -235,6 +259,12 @@ kill_list() {
 kill_pidfile "$R/tmp/revwatch.pid"
 kill_list $(proc_pids '/home/tesla/revwatch.sh')
 kill_list $(proc_pids 'ssh -N -T -i /home/tesla/.ssh/id_rev')
+if [ "$APPLY" = 1 ] && [ -z "$R" ]; then
+  sleep 1
+  for p in $(proc_pids '/home/tesla/revwatch.sh') $(proc_pids 'ssh -N -T -i /home/tesla/.ssh/id_rev'); do
+    kill -9 "$p" 2>/dev/null || true
+  done
+fi
 kill_pidfile "$R/tmp/sshd_tesla.pid"
 kill_list $(proc_pids 'sshd -f /home/tesla/.ssh/sshd_tesla.conf')
 

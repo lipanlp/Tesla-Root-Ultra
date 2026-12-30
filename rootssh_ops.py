@@ -103,8 +103,11 @@ def _now_iso() -> str:
 
 
 def _tunnel_error() -> str:
-    if _OPS_TARGET.get() is not None:
-        return "车机 Tailscale 主机不可达：请确认 Mac 已登录 tailnet、车机在线，且主机/端口/密钥正确"
+    target = _OPS_TARGET.get()
+    if target is not None:
+        inner = getattr(target, "target", target)
+        if getattr(inner, "mode", None) != "tunnel":
+            return "车机 Tailscale 主机不可达：请确认 Mac 已登录 tailnet、车机在线，且主机/端口/密钥正确"
     return "隧道未连通：请先在「① U 盘 / SSH 通道」启动 SSH 并完成 U 盘触发"
 
 
@@ -179,10 +182,19 @@ def changes_csv() -> Path:
     return _backup_dir() / "config_changes.csv"
 
 
+_BOOL_TRUE = frozenset(("true", "1", "on", "yes", "开"))
+_BOOL_FALSE = frozenset(("false", "0", "off", "no", "关"))
+_backup_io_lock = threading.Lock()
+
+
 def _bool_same(a, b) -> bool:
-    def norm(x):
-        return str(x).strip().lower() in ("true", "1", "on", "yes", "开")
-    return norm(a) == norm(b)
+    sa = str(a).strip().lower()
+    sb = str(b).strip().lower()
+    if sa in _BOOL_TRUE and sb in _BOOL_TRUE:
+        return True
+    if sa in _BOOL_FALSE and sb in _BOOL_FALSE:
+        return True
+    return False
 
 
 def _looks_changed(cur, ini) -> bool:
@@ -222,8 +234,8 @@ def parse_ldvs(text: str) -> dict:
 
 def read_live() -> tuple[dict | None, str | None]:
     res = _run_ssh(
-        "printf '__TRS_BEGIN__\\n'; /usr/local/bin/ldvs; printf '\\n__TRS_END__\\n'",
-        timeout=30,
+        "printf '__TRS_BEGIN__\\n'; /usr/local/bin/ldvs; rc=$?; printf '\\n__TRS_END__\\n'; exit \"$rc\"",
+        timeout=90,
     )
     out = res["stdout"]
     if res["rc"] != 0 or "__TRS_BEGIN__" not in out or "__TRS_END__" not in out:
@@ -246,26 +258,35 @@ def load_initial() -> dict:
 
 
 def save_initial(vals: dict) -> Path:
-    path = initial_path()
-    if not path.exists():
-        tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps({"ts": _now_iso(), "vals": vals}, ensure_ascii=False, indent=1), encoding="utf-8")
-        os.replace(tmp, path)
-        try:
-            os.chmod(path, 0o600)
-        except OSError:
-            pass
-    return path
+    with _backup_io_lock:
+        path = initial_path()
+        if not path.exists():
+            tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+            try:
+                tmp.write_text(json.dumps({"ts": _now_iso(), "vals": vals}, ensure_ascii=False, indent=1), encoding="utf-8")
+                os.replace(tmp, path)
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
+            finally:
+                if tmp.exists():
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+        return path
 
 
 def log_change(key: str, old: str, new: str, ok: bool, note: str = "") -> None:
-    path = changes_csv()
-    newfile = not path.exists()
-    with path.open("a", newline="", encoding="utf-8") as fh:
-        writer = csv.writer(fh)
-        if newfile:
-            writer.writerow(["time", "key", "old", "new", "result", "note"])
-        writer.writerow([_now_iso(), key, old, new, "ok" if ok else "fail", note])
+    with _backup_io_lock:
+        path = changes_csv()
+        newfile = not path.exists()
+        with path.open("a", newline="", encoding="utf-8") as fh:
+            writer = csv.writer(fh)
+            if newfile:
+                writer.writerow(["time", "key", "old", "new", "result", "note"])
+            writer.writerow([_now_iso(), key, old, new, "ok" if ok else "fail", note])
 
 
 def _validate_config_key(key) -> str:
@@ -469,14 +490,26 @@ def _cmd_append(job: dict, text: str) -> None:
 
 
 def _kill_cmd_job(job: dict, reason: str) -> None:
-    proc = job.get("proc")
-    if reason == "timeout":
-        job["timed_out"] = True
+    with _cmd_lock:
+        proc = job.get("proc")
+        if reason == "timeout":
+            job["timed_out"] = True
     if proc is not None and proc.poll() is None:
         try:
             proc.terminate()
         except Exception:  # noqa: BLE001
             pass
+
+        def _force_kill():
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        killer = threading.Timer(2.0, _force_kill)
+        killer.daemon = True
+        killer.start()
 
 
 def start_command(command, timeout: float = 120) -> dict:
@@ -528,8 +561,10 @@ def start_command(command, timeout: float = 120) -> dict:
                 job["output"] += f"[启动失败] {exc}\n"
                 job["finished_at"] = time.time()
             return
-        job["proc"] = proc
-        if job["stop_requested"]:
+        with _cmd_lock:
+            job["proc"] = proc
+            already_stop = job["stop_requested"]
+        if already_stop:
             _kill_cmd_job(job, "stop")
         timer = threading.Timer(timeout, lambda: _kill_cmd_job(job, "timeout"))
         timer.daemon = True
@@ -563,23 +598,29 @@ def start_command(command, timeout: float = 120) -> dict:
                     proc.stdout.close()
             except Exception:  # noqa: BLE001
                 pass
-            if job["stop_requested"]:
+            with _cmd_lock:
+                stop_req = job["stop_requested"]
+                timed_out = job["timed_out"]
+            if stop_req:
                 _cmd_append(job, "\n[已停止]\n")
                 state = "stopped"
-            elif job["timed_out"]:
+            elif timed_out:
                 _cmd_append(job, "\n[执行超时，已终止]\n")
                 state = "timeout"
-                job["error"] = "执行超时"
             else:
                 state = "done"
             with _cmd_lock:
+                if timed_out and not stop_req:
+                    job["error"] = "执行超时"
                 job["rc"] = rc
                 job["state"] = state
                 job["finished_at"] = time.time()
                 job["proc"] = None
 
     threading.Thread(target=runner, daemon=True, name=f"rootssh-cmd-{job_id}").start()
-    return {"ok": True, "job": _cmd_public(job)}
+    with _cmd_lock:
+        pub = _cmd_public(job)
+    return {"ok": True, "job": pub}
 
 
 def command_job_status(job_id: str) -> dict:
@@ -593,13 +634,14 @@ def command_job_status(job_id: str) -> dict:
 def stop_command(job_id: str) -> dict:
     with _cmd_lock:
         job = _cmd_jobs.get(str(job_id or ""))
-    if not job:
-        return {"ok": False, "error": "任务不存在"}
-    if job["state"] != "running":
-        return {"ok": True, "job": _cmd_public(job), "message": "任务已结束"}
-    job["stop_requested"] = True
+        if not job:
+            return {"ok": False, "error": "任务不存在"}
+        if job["state"] != "running":
+            return {"ok": True, "job": _cmd_public(job), "message": "任务已结束"}
+        job["stop_requested"] = True
+        pub = _cmd_public(job)
     _kill_cmd_job(job, "stop")
-    return {"ok": True, "message": "已请求停止", "job": _cmd_public(job)}
+    return {"ok": True, "message": "已请求停止", "job": pub}
 
 
 def shutdown_commands() -> None:
@@ -647,7 +689,11 @@ def _human_size(size: int) -> str:
 
 
 def _remote_size(path: str) -> tuple[int | None, str | None]:
-    res = _run_ssh("wc -c < " + rsk.shq(path), timeout=15)
+    qp = rsk.shq(path)
+    res = _run_ssh(
+        f"if [ -f {qp} ]; then stat -c %s {qp} 2>/dev/null || wc -c < {qp}; else echo '不是普通文件' >&2; exit 1; fi",
+        timeout=15,
+    )
     if res["rc"] != 0:
         return None, (res["stderr"] or res["stdout"] or "无法读取文件大小").strip()[:200]
     m = re.search(r"(\d+)", res["stdout"])
@@ -662,10 +708,13 @@ def parse_ls_output(output: str) -> list[dict]:
         line = raw.rstrip()
         if not line.strip() or line.startswith("total "):
             continue
-        parts = line.split(None, 8)
-        if len(parts) < 9:
+        is_dev = line[:1] in ("b", "c")
+        parts = line.split(None, 9 if is_dev else 8)
+        if len(parts) < (10 if is_dev else 9):
             continue
-        mode, size_raw, name = parts[0], parts[4], parts[8]
+        mode = parts[0]
+        size_raw = "0" if is_dev else parts[4]
+        name = parts[9] if is_dev else parts[8]
         is_link = " -> " in name
         if is_link:
             name = name.split(" -> ", 1)[0]
@@ -693,7 +742,7 @@ def list_dir(path: str) -> dict:
         return {"ok": False, "error": _tunnel_error(), "path": p}
     res = _run_ssh("LC_ALL=C ls -la " + rsk.shq(p) + " 2>&1", timeout=20)
     out = res["stdout"]
-    if res["rc"] != 0 or any(x in out for x in ("Permission denied", "Connection refused", "No such file", "not found")):
+    if res["rc"] != 0:
         first = next((ln.strip() for ln in out.replace("\r", "").split("\n") if ln.strip()), "")
         if res["rc"] == 124:
             return {"ok": False, "error": "读取超时（隧道未连通？）", "path": p}
@@ -748,10 +797,15 @@ def save_file(path: str, content: str) -> dict:
     tmp = p + ".trs_new"
     up = _ssh_raw("cat > " + rsk.shq(tmp), timeout=30, input_bytes=data)
     if up["rc"] != 0:
+        try:
+            _run_ssh("rm -f " + rsk.shq(tmp), timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
         msg = (up["stderr"] or up["stdout"] or b"").decode("utf-8", "replace").strip()
         return {"ok": False, "error": "上传新内容失败：" + (msg[:200] or "ssh 返回非零")}
+    # 用 cp -Lp 解引用符号链接，避免 .bak 变成指向原文件的符号链接导致 restore 时 cat 截断清空
     cmd = (
-        "if [ -f {p} ]; then cp -a {p} {bak} 2>/dev/null; fi; "
+        "( ! [ -f {p} ] || cp -Lp {p} {bak} || cp -L {p} {bak} ) && "
         "cat {tmp} > {p} && rm -f {tmp} && echo __OK__"
     ).format(p=rsk.shq(p), bak=rsk.shq(p + ".bak"), tmp=rsk.shq(tmp))
     res = _run_ssh(cmd, timeout=30)
@@ -806,10 +860,14 @@ def upload_file(dir_path: str, filename: str, content_b64: str) -> dict:
     tmp = remote + ".trs_new"
     up = _ssh_raw("cat > " + rsk.shq(tmp), timeout=60, input_bytes=data)
     if up["rc"] != 0:
+        try:
+            _run_ssh("rm -f " + rsk.shq(tmp), timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
         msg = (up["stderr"] or up["stdout"] or b"").decode("utf-8", "replace").strip()
         return {"ok": False, "error": "上传失败：" + (msg[:200] or "ssh 返回非零")}
     cmd = (
-        "if [ -f {r} ]; then cp -a {r} {bak} 2>/dev/null; fi; "
+        "( ! [ -f {r} ] || cp -Lp {r} {bak} || cp -L {r} {bak} ) && "
         "mv -f {t} {r} && echo __OK__"
     ).format(r=rsk.shq(remote), bak=rsk.shq(remote + ".bak"), t=rsk.shq(tmp))
     res = _run_ssh(cmd, timeout=30)
@@ -1244,7 +1302,7 @@ def unroot_car(apply: bool = False, keep_tailscale: bool = False) -> dict:
     日志在 /tmp/tesla-unroot.log（/tmp 在重启后自动清空）。
     """
     if not _remote_up():
-        return {"ok": False, "error": "车机隧道未连通：请先在「① U 盘 / SSH 通道」建立 Root SSH 隧道"}
+        return {"ok": False, "error": _tunnel_error()}
     try:
         script = _unroot_script_bytes()
     except OpsError as exc:

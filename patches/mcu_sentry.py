@@ -357,8 +357,9 @@ def _gui_cn_jcc(off, fsize):
             return {"off": off + j, "old": b[j:j + 2].hex(),
                     "new": "eb" + b[j + 1:j + 2].hex()}
         if j + 5 < len(b) and b[j] == 0x0F and 0x80 <= b[j + 1] <= 0x8F:
+            # 6 字节 0F 8x rel32 → 90 E9 rel32（前补 NOP 保持长度 6B 且跳转目标 RIP_next=off+6 不变）
             return {"off": off + j, "old": b[j:j + 6].hex(),
-                    "new": "e9" + b[j + 2:j + 6].hex()}
+                    "new": "90e9" + b[j + 2:j + 6].hex()}
     return None
 
 
@@ -678,7 +679,10 @@ def _revert_gui(stop_svc=True):
         if stop_svc:
             ssh_ok("sv stop %s 2>/dev/null; sleep 2; echo stopped" % GUI_SVC, timeout=30)
         uok, udet = _umount_all(GUI_LIB)
-        ok, o, e = ssh_ok("rm -f %s %s; echo cleaned" % (GUI_COPY, GUI_GUARD), timeout=60)
+        if uok:
+            ok, o, e = ssh_ok("rm -f %s %s; echo cleaned" % (GUI_COPY, GUI_GUARD), timeout=60)
+        else:
+            ok, o, e = False, "", "卸载失败，保留副本以免产生已删 inode 挂载"
         steps.append({"step": "卸载并清理 libQtCarGUI 副本", "ok": uok and ok,
                       "detail": "%s；%s" % (udet, (o or e).strip()[:120])})
 
@@ -736,11 +740,12 @@ def _apply_live(do_restart=True):
     if not okp:
         return steps, False
 
-    # 3) bind-mount（已挂着就不叠层）
+    # 3) bind-mount（已挂着就不叠层；显式 remount,bind,exec 防 /tmp 为 noexec）
     ok, o, e = ssh_ok(
         "if awk -v t=%s '$2==t' /proc/mounts | grep -q .; then echo mounted; "
-        "else mount --bind %s %s && awk -v t=%s '$2==t{print \"mounted\"}' /proc/mounts; fi"
-        % (HERMES_RUN, HL_PATCHED, HERMES_RUN, HERMES_RUN), timeout=60)
+        "else mount --bind %s %s && (mount -o remount,bind,exec,nosuid,nodev %s 2>/dev/null || true) && "
+        "awk -v t=%s '$2==t{print \"mounted\"}' /proc/mounts; fi"
+        % (HERMES_RUN, HL_PATCHED, HERMES_RUN, HERMES_RUN, HERMES_RUN), timeout=60)
     steps.append({"step": "bind-mount hermes-livestream run", "ok": ok and "mounted" in (o or ""),
                   "detail": (o or e).strip()})
     if not (ok and "mounted" in (o or "")):
@@ -860,9 +865,29 @@ def _apply(patches=None, do_restart=True):
 
     steps = []
 
-    # 0) 实时画面能力：QtCarServer 的 hasWebcamFeature 恒 true（上报 webcam_supported）
-    #    按符号名动态定位（不写死偏移，换固件也能用）；找不到只是警告，不挡主流程。
-    web = None
+    # 1) 关 xpin：bind-mount 覆盖可执行文件会被 xpin 拒（buried_kind="verity"）
+    ok, o, e = ssh_ok("echo 0 > %s && cat %s" % (XPIN, XPIN), timeout=20)
+    steps.append({"step": "关闭 xpin", "ok": ok, "detail": (o or e).strip()})
+    if not ok:
+        return {"ok": False, "msg": "关闭 xpin 失败：%s" % e, "steps": steps}
+
+    # 2) 停服务再复制，避免 "Text file busy"
+    ok, o, e = ssh_ok("sv stop %s 2>/dev/null; echo stopped" % SVC, timeout=30)
+    steps.append({"step": "停止 QtCarServer", "ok": ok, "detail": (o or e).strip()})
+
+    def _restart_on_fail():
+        if do_restart:
+            ssh_ok("sv start %s 2>/dev/null || sv restart %s 2>/dev/null" % (SVC, SVC), timeout=30)
+
+    # 2b) 之前挂过的层先卸干净（否则后续定位与 cp 读到的都是旧补丁副本，而且还会叠层）
+    if _is_mounted(BINPATH):
+        uok, udet = _umount_all(BINPATH)
+        steps.append({"step": "卸掉 QtCarServer 旧挂载层", "ok": uok, "detail": udet})
+        if not uok:
+            _restart_on_fail()
+            return {"ok": False, "msg": "卸载 QtCarServer 旧挂载层失败：%s" % udet, "steps": steps}
+
+    # 2c) 实时画面能力：在卸掉旧挂载（露出原版 BINPATH）后再动态定位 hasWebcamFeature
     loc = _gui_locate([("webcam", SYM_BIN_WEBCAM)], path=BINPATH)
     if loc.get("ok"):
         w = loc["webcam"]
@@ -887,22 +912,21 @@ def _apply(patches=None, do_restart=True):
         steps.append({"step": "定位 hasWebcamFeature 入口", "ok": True,
                       "detail": "找不到符号，跳过 webcam 能力补丁：%s" % loc.get("msg", "")})
 
-    # 1) 关 xpin：bind-mount 覆盖可执行文件会被 xpin 拒（buried_kind="verity"）
-    ok, o, e = ssh_ok("echo 0 > %s && cat %s" % (XPIN, XPIN), timeout=20)
-    steps.append({"step": "关闭 xpin", "ok": ok, "detail": (o or e).strip()})
-    if not ok:
-        return {"ok": False, "msg": "关闭 xpin 失败：%s" % e, "steps": steps}
+    # 3) 写前逐处核对原字节，再复制 + patch（防止固件不符时盲写）
+    bad_pre = []
+    for p in patches:
+        if p.get("old"):
+            ok_pre, o_pre, _ = ssh_ok(
+                "od -An -v -tx1 -j %d -N %d %s 2>/dev/null | tr -d ' \\n'"
+                % (p["offset"], len(p["old"]) // 2, BINPATH), timeout=20)
+            got_pre = (o_pre or "").strip().lower()
+            if not ok_pre or (got_pre != p["old"].lower() and got_pre != p["new"].lower()):
+                bad_pre.append("#%s@0x%X(期望%s得%s)" % (p.get("id"), p["offset"], p["old"], got_pre or "空"))
+    if bad_pre:
+        steps.append({"step": "写前字节核对", "ok": False, "detail": "; ".join(bad_pre[:6])})
+        _restart_on_fail()
+        return {"ok": False, "msg": "原版字节与预期不符（固件版本不同？），已中止：" + "; ".join(bad_pre[:4]), "steps": steps}
 
-    # 2) 停服务再复制，避免 "Text file busy"
-    ok, o, e = ssh_ok("sv stop %s 2>/dev/null; echo stopped" % SVC, timeout=30)
-    steps.append({"step": "停止 QtCarServer", "ok": ok, "detail": (o or e).strip()})
-
-    # 2b) 之前挂过的层先卸干净（否则 cp 读到的是旧补丁副本，而且还会叠层）
-    if _is_mounted(BINPATH):
-        uok, udet = _umount_all(BINPATH)
-        steps.append({"step": "卸掉 QtCarServer 旧挂载层", "ok": uok, "detail": udet})
-
-    # 3) 复制 + patch
     cmds = ["cp %s %s" % (BINPATH, PATCHED), "chmod 755 %s" % PATCHED]
     for p in patches:
         cmds.append(hexdd(p["offset"], p["new"]))
@@ -910,9 +934,10 @@ def _apply(patches=None, do_restart=True):
     steps.append({"step": "复制并打补丁（%d 处）" % len(patches), "ok": ok,
                   "detail": (o or e).strip()[-400:]})
     if not ok:
+        _restart_on_fail()
         return {"ok": False, "msg": "打补丁失败：%s" % e, "steps": steps}
 
-    # 4) 回读校验：确认每处字节都真的变了
+    # 4) 回读校验：确认每处字节都真的变了；不通过直接中止（不挂载）
     checks = []
     for p in patches:
         c = "dd if=%s bs=1 skip=%d count=%d 2>/dev/null | od -An -tx1 | tr -d ' \\n'" % (
@@ -921,17 +946,25 @@ def _apply(patches=None, do_restart=True):
         got = (o2 or "").strip().lower()
         checks.append({"id": p["id"], "expect": p["new"].lower(), "got": got,
                        "ok": got == p["new"].lower()})
-    steps.append({"step": "回读校验补丁字节", "ok": all(x["ok"] for x in checks),
+    all_checked = all(x["ok"] for x in checks)
+    steps.append({"step": "回读校验补丁字节", "ok": all_checked,
                   "detail": "; ".join("#%d %s" % (x["id"], "ok" if x["ok"] else
                                                   "期望%s得%s" % (x["expect"], x["got"]))
                                       for x in checks)})
+    if not all_checked:
+        _restart_on_fail()
+        return {"ok": False, "msg": "回读校验失败，未挂载补丁副本（已重启原服务）",
+                "steps": steps, "checks": checks}
 
-    # 5) bind-mount（挂之前再确认没有残留层）
-    ok, o, e = ssh_ok("mount --bind %s %s && awk '$2==\"%s\"{print \"mounted\"}' /proc/mounts"
-                      % (PATCHED, BINPATH, BINPATH), timeout=40)
+    # 5) bind-mount（显式 remount,bind,exec 防 /tmp 为 noexec）
+    ok, o, e = ssh_ok(
+        "mount --bind %s %s && (mount -o remount,bind,exec,nosuid,nodev %s 2>/dev/null || true) && "
+        "awk '$2==\"%s\"{print \"mounted\"}' /proc/mounts"
+        % (PATCHED, BINPATH, BINPATH, BINPATH), timeout=40)
     steps.append({"step": "bind-mount 覆盖", "ok": ok and "mounted" in o,
                   "detail": (o or e).strip()})
     if not (ok and "mounted" in o):
+        _restart_on_fail()
         return {"ok": False, "msg": "bind-mount 失败（xpin 未关闭或文件系统只读）：%s" % e,
                 "steps": steps}
 

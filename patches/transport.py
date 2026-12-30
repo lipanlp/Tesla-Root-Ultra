@@ -167,8 +167,9 @@ class Transport:
         if t.key:
             opts += ["-i", t.key, "-o", "IdentitiesOnly=yes"]
         known = rsk.runtime_dir() / "known_hosts_patch"
+        known_opt = f'UserKnownHostsFile="{known}"' if " " in str(known) else f"UserKnownHostsFile={known}"
         return opts + [
-            "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={known}",
+            "-o", "StrictHostKeyChecking=accept-new", "-o", known_opt,
             "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "-o", "LogLevel=ERROR",
         ]
 
@@ -212,7 +213,7 @@ class Transport:
     def run_ok(self, cmd: str, timeout: float = 90):
         """执行并要求返回码 0，返回 (ok, stdout, err)；err 在成功时为空串。"""
         rc, out, err = self.run(cmd, timeout=timeout)
-        return rc == 0, out, (err.strip() or f"rc={rc}")
+        return rc == 0, out, ("" if rc == 0 else (err.strip() or f"rc={rc}"))
 
     def check(self, timeout: float = 8) -> bool:
         """通道可用性：远程执行 echo 并核对标记。"""
@@ -220,25 +221,28 @@ class Transport:
         return ok and RESULT_MARKER in out
 
     def copy_from(self, remote_path: str, local_path, timeout: float = 300) -> dict:
-        """把车机上的文件拉回本机（scp over 同一条通道）。"""
+        """把车机上的文件拉回本机（走同一条 SSH 通道流式读取，不依赖车机 sftp-server/scp）。"""
         remote_path = str(remote_path)
         if not remote_path.startswith("/") or any(c in remote_path for c in "\r\n\x00"):
             return {"ok": False, "msg": "远程路径必须是绝对路径"}
+        rc, data, err_b = self.run_bytes("cat -- " + rsk.shq(remote_path), timeout=timeout)
+        if rc != 0:
+            err = err_b.decode("utf-8", "replace").strip()
+            return {"ok": False, "msg": "拉取失败：" + (err[-300:] or f"ssh rc={rc}")}
+        dst = Path(local_path)
+        tmp = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
         try:
-            exe = _find_exe("scp")
-        except TransportError as exc:
-            return {"ok": False, "msg": str(exc)}
-        argv = [exe, *self._options("-P"), f"{self._dest()}:{remote_path}", str(local_path)]
-        try:
-            proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "msg": f"拉取超时（{timeout:g} 秒）"}
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_bytes(data)
+            os.replace(tmp, dst)
         except OSError as exc:
-            return {"ok": False, "msg": f"拉取失败：{exc}"}
-        if proc.returncode != 0:
-            return {"ok": False, "msg": "拉取失败：" + ((proc.stderr or proc.stdout or "").strip()[-300:] or f"scp rc={proc.returncode}")}
-        size = os.path.getsize(local_path) if os.path.exists(local_path) else 0
-        return {"ok": True, "path": str(local_path), "size": size}
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            return {"ok": False, "msg": f"写入本地文件失败：{exc}"}
+        return {"ok": True, "path": str(dst), "size": len(data)}
 
 
 # --------------------------------------------------------------------------- #

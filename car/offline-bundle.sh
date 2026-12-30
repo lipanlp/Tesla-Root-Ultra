@@ -57,7 +57,7 @@ case "$ARCH" in
 	*) die "不支持的架构：${ARCH}（可选 amd64 / arm64 / arm / 386）" ;;
 esac
 case "$VERSION" in
-	""|*[!0-9.]*) die "版本号格式不对：$VERSION" ;;
+	""|.*|*.|*..*|*[!0-9.]*) die "版本号格式不对：$VERSION" ;;
 esac
 
 for _need in install.sh prepare-command.sh; do
@@ -81,12 +81,13 @@ sha256_of() {
 }
 
 make_tar() {
-	# $1 = 输出 tar.gz；$2 = 包含 tailscale-kit/ 的暂存目录
-	_out="$1"; _stage="$2"
-	rm -f "$_out" 2>/dev/null
-	if ! COPYFILE_DISABLE=1 tar --format ustar -czf "$_out" -C "$_stage" tailscale-kit 2>/dev/null; then
-		COPYFILE_DISABLE=1 tar -czf "$_out" -C "$_stage" tailscale-kit || die "打包失败：$_out"
+	# $1 = 输出 tar.gz；$2 = 包含 tailscale-kit/ 的暂存目录（先写 .tmp 再原子替换）
+	_out="$1"; _stage="$2"; _tmp="${_out}.tmp.$$"
+	rm -f "$_tmp" 2>/dev/null
+	if ! COPYFILE_DISABLE=1 tar --format ustar -czf "$_tmp" -C "$_stage" tailscale-kit 2>/dev/null; then
+		COPYFILE_DISABLE=1 tar -czf "$_tmp" -C "$_stage" tailscale-kit || { rm -f "$_tmp" 2>/dev/null; die "打包失败：$_out"; }
 	fi
+	mv -f "$_tmp" "$_out" || { rm -f "$_tmp" 2>/dev/null; die "写入产物失败：$_out"; }
 }
 
 copy_scripts() {
@@ -116,6 +117,7 @@ print_result() {
 # ---------------------------------------------------------------------------
 if [ "$SCRIPTS_ONLY" = "1" ]; then
 	TMP="$DIST/.staging.$$"
+	trap 'rm -rf "$TMP"' EXIT INT TERM
 	rm -rf "$TMP" 2>/dev/null
 	mkdir -p "$TMP" || die "无法创建临时目录"
 	copy_scripts "$TMP"

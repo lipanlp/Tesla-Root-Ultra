@@ -31,9 +31,10 @@ DATA_ENV = "TESLA_ROOT_DATA"
 
 def data_root() -> Path:
     """可写运行数据根（见模块说明）。可能尚不存在，调用方负责 mkdir。"""
-    raw = os.environ.get(DATA_ENV)
+    raw = (os.environ.get(DATA_ENV) or "").strip()
     if raw:
-        return Path(raw).expanduser()
+        p = Path(raw).expanduser()
+        return p if p.is_absolute() else p.resolve()
     if not FROZEN:
         return _SRC_ROOT
     system = platform.system()
@@ -79,7 +80,26 @@ def writable_kit_dir(src_dir) -> Path:
         target = dst / item.name
         try:
             if not target.exists() or target.read_bytes() != item.read_bytes():
-                shutil.copy2(item, target)
+                tmp = dst / f".{item.name}.{os.getpid()}.tmp"
+                try:
+                    shutil.copy2(item, tmp)
+                    mode = 0o755 if item.suffix == ".sh" else 0o644
+                    try:
+                        os.chmod(tmp, mode)
+                    except OSError:
+                        pass
+                    if target.exists():
+                        try:
+                            os.chmod(target, 0o644)
+                        except OSError:
+                            pass
+                    os.replace(tmp, target)
+                finally:
+                    if tmp.exists():
+                        try:
+                            tmp.unlink()
+                        except OSError:
+                            pass
         except OSError:
             pass
     return dst

@@ -52,13 +52,12 @@ def win32_error_text(code) -> str:
 
 
 def describe_error(exc) -> str:
-    """把 OSError / WinError 转成可读中文；Windows 上附带 Win32 错误码说明。"""
-    code = getattr(exc, "winerror", None)
-    if code is None:
-        code = getattr(exc, "errno", None)
+    """把 OSError / WinError 转成可读中文；Windows 上仅按 Win32 winerror 查表，避免混淆 POSIX errno。"""
+    winerr = getattr(exc, "winerror", None)
     base = getattr(exc, "strerror", None) or str(exc)
-    if platform.system() == "Windows" and isinstance(code, int) and code in WIN32_ERROR_TEXT:
-        return f"{WIN32_ERROR_TEXT[code]}（WinError {code}）"
+    if isinstance(winerr, int) and winerr in WIN32_ERROR_TEXT:
+        return f"{WIN32_ERROR_TEXT[winerr]}（WinError {winerr}）"
+    code = getattr(exc, "errno", None)
     if isinstance(code, int) and code in WIN32_ERROR_TEXT and code >= 1000:
         return f"{WIN32_ERROR_TEXT[code]}（错误码 {code}）"
     return str(base)
@@ -80,8 +79,9 @@ def split_payload_offset(payload_off: int, block_size: int) -> tuple[int, int]:
 
 DKIOCGETBLOCKCOUNT = 0x40086419  # _IOR('d', 25, uint64_t)  macOS（sys/disk.h）
 DKIOCGETBLOCKSIZE = 0x40046418   # _IOR('d', 24, uint32_t)  macOS（sys/disk.h）
-BLKGETSIZE64 = 0x80081272        # Linux
+BLKGETSIZE64 = 0x80081272 if struct.calcsize("P") == 8 else 0x80041272  # Linux
 BLKSSZGET = 0x1268               # Linux
+BLKFLSBUF = 0x1261               # Linux: 刷新块设备页缓存，避免回读命中 RAM 缓存
 
 
 def sha256_hex(data: bytes) -> str:
@@ -92,34 +92,69 @@ def now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
-def _read_at(fd: int, offset: int, size: int) -> bytes:
+def _chown_like_parent(path: Path) -> None:
+    """在 POSIX 上以 root 运行时，把新建文件属主改为父目录属主，避免非 root 进程读不到备份/结果。"""
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        return
     try:
-        return os.pread(fd, size, offset)
-    except (AttributeError, OSError):
-        os.lseek(fd, offset, os.SEEK_SET)
+        pst = path.parent.stat()
+        os.chown(path, pst.st_uid, pst.st_gid)
+    except OSError:
+        pass
+
+
+def _flush_block_cache(fd: int, path: str) -> None:
+    """Linux 块设备回读前刷掉内核页缓存，确保回读来自真实物理介质。"""
+    if platform.system() == "Linux" and path.startswith("/dev/"):
+        try:
+            import fcntl
+            fcntl.ioctl(fd, BLKFLSBUF)
+        except OSError:
+            pass
+
+
+def _read_at(fd: int, offset: int, size: int) -> bytes:
+    if hasattr(os, "pread"):
         chunks = []
         remaining = size
+        pos = offset
         while remaining > 0:
-            chunk = os.read(fd, remaining)
+            chunk = os.pread(fd, remaining, pos)
             if not chunk:
                 break
             chunks.append(chunk)
             remaining -= len(chunk)
+            pos += len(chunk)
         return b"".join(chunks)
+    os.lseek(fd, offset, os.SEEK_SET)
+    chunks = []
+    remaining = size
+    while remaining > 0:
+        chunk = os.read(fd, remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
 def _write_at(fd: int, offset: int, data: bytes) -> int:
-    try:
-        return os.pwrite(fd, data, offset)
-    except (AttributeError, OSError):
-        os.lseek(fd, offset, os.SEEK_SET)
+    if hasattr(os, "pwrite"):
         total = 0
         while total < len(data):
-            n = os.write(fd, data[total:])
+            n = os.pwrite(fd, data[total:], offset + total)
             if n <= 0:
                 break
             total += n
         return total
+    os.lseek(fd, offset, os.SEEK_SET)
+    total = 0
+    while total < len(data):
+        n = os.write(fd, data[total:])
+        if n <= 0:
+            break
+        total += n
+    return total
 
 
 def _win_open(path: str, write: bool):
@@ -192,6 +227,8 @@ def _parse_win_geometry(raw: bytes):
     _cyl, _media, _tracks, _spt, bytes_per_sector, disk_size = struct.unpack_from("<QIIIIQ", raw, 0)
     if not bytes_per_sector:
         raise OSError(0, "设备报告的逻辑扇区大小为 0")
+    if disk_size % bytes_per_sector != 0:
+        raise OSError(0, f"设备总字节数 {disk_size} 不是逻辑块 {bytes_per_sector} 的整数倍")
     return int(disk_size // SECTOR), int(bytes_per_sector)
 
 
@@ -218,6 +255,10 @@ def device_geometry(fd: int, path: str):
         buf2 = bytearray(4)
         fcntl.ioctl(fd, BLKSSZGET, buf2)
         bs = struct.unpack("I", buf2)[0]
+        if bs <= 0:
+            raise OSError(0, "设备报告的逻辑块大小为 0")
+        if total_bytes % bs != 0:
+            raise OSError(0, f"设备总字节数 {total_bytes} 不是逻辑块 {bs} 的整数倍")
         return int(total_bytes // SECTOR), int(bs)
     if sysname == "Windows" and path.startswith("\\\\.\\"):
         return _win_disk_geometry(fd)
@@ -286,6 +327,9 @@ def prepare_target(fd: int, device: str, sector: int, expected_n, result: dict):
         result["error"] = "扇区 0 不是有效的 MBR（缺少 0x55AA 签名），拒绝操作"
         return None
     units = bs // SECTOR  # MBR 主分区表项的 start/count 以逻辑块为单位
+    block_off, _ = split_payload_offset(payload_offset_bytes(sector), bs)
+    block_start512 = block_off // SECTOR
+    block_end512 = (block_off + bs) // SECTOR
     for part in parts:
         if part["count"] <= 0:
             continue
@@ -294,8 +338,8 @@ def prepare_target(fd: int, device: str, sector: int, expected_n, result: dict):
             return None
         start512 = part["start"] * units
         end512 = (part["start"] + part["count"]) * units
-        if start512 <= sector < end512:
-            result["error"] = (f"目标扇区 {sector} 位于 MBR 分区 {part['index']} 内"
+        if start512 < block_end512 and end512 > block_start512:
+            result["error"] = (f"目标扇区 {sector} 所在逻辑块 [{block_start512}, {block_end512}) 位于 MBR 分区 {part['index']} 内"
                                f"（LBA {part['start']}+{part['count']} × {bs} B），拒绝操作")
             return None
     result["mbr_partitions"] = parts
@@ -371,29 +415,39 @@ def cmd_write(args) -> dict:
         except OSError as exc:
             return fail("backup", f"读取原始逻辑块失败：{describe_error(exc)}")
         original_slice = original_block[in_block:in_block + SECTOR]
-        result["original_sha256"] = sha256_hex(original_block)
-        result["original_slice_sha256"] = sha256_hex(original_slice)
+        orig_sha = sha256_hex(original_block)
+        orig_slice_sha = sha256_hex(original_slice)
         result["payload_offset"] = payload_off
         result["block_offset"] = block_off
         result["in_block"] = in_block
 
         backup_path = Path(args.backup_file)
+        tmp = backup_path.with_name(backup_path.name + ".tmp")
         try:
             backup_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = backup_path.with_name(backup_path.name + ".tmp")
             with open(tmp, "wb") as handle:
                 handle.write(original_block)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(tmp, backup_path)
+            _chown_like_parent(backup_path)
             try:
                 os.chmod(backup_path, 0o600)
             except OSError:
                 pass
-            if sha256_hex(backup_path.read_bytes()) != result["original_sha256"]:
+            if sha256_hex(backup_path.read_bytes()) != orig_sha:
                 return fail("backup", "备份文件回读校验失败")
         except OSError as exc:
             return fail("backup", f"写入备份文件失败：{describe_error(exc)}")
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+        # 仅在备份落盘并校验成功后才记录 original_sha256，避免备份失败时误标 needs_restore
+        result["original_sha256"] = orig_sha
+        result["original_slice_sha256"] = orig_slice_sha
         result["backup_file"] = str(backup_path)
         result["backup_bytes"] = len(original_block)
 
@@ -421,6 +475,7 @@ def cmd_write(args) -> dict:
     try:
         fd2 = _open_device(args.device, False)
         try:
+            _flush_block_cache(fd2, args.device)
             readback = _read_at(fd2, block_off, bs)
         finally:
             os.close(fd2)
@@ -523,6 +578,7 @@ def cmd_restore(args) -> dict:
     try:
         fd2 = _open_device(args.device, False)
         try:
+            _flush_block_cache(fd2, args.device)
             readback = _read_at(fd2, block_off, bs)
         finally:
             os.close(fd2)
@@ -630,6 +686,11 @@ def cmd_dismount(args) -> dict:
         "$ProgressPreference = 'SilentlyContinue'\n"
         "$disk = %d\n"
         "try {\n"
+        "  $d = Get-Disk -Number $disk -ErrorAction Stop\n"
+        "  if ($d.BusType -ne 'USB' -or $d.IsSystem -or $d.IsBoot) {\n"
+        "    Write-Output ('ERROR:拒绝卸载非 USB 或系统磁盘 #' + $disk)\n"
+        "    exit 1\n"
+        "  }\n"
         "  $parts = @(Get-Partition -DiskNumber $disk -ErrorAction Stop | Where-Object { $_.DriveLetter })\n"
         "  if ($parts.Count -eq 0) { Write-Output 'NO_VOLUMES'; exit 0 }\n"
         "  $letters = @()\n"
@@ -666,12 +727,19 @@ def cmd_dismount(args) -> dict:
 def _write_result(result_file: str, result: dict) -> None:
     if not result_file:
         return
+    path = Path(result_file)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
-        path = Path(result_file)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+        _chown_like_parent(path)
     except OSError:
-        pass
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
 
 
 def build_parser() -> argparse.ArgumentParser:

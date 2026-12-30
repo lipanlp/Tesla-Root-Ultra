@@ -124,8 +124,17 @@ def _keygen_exe() -> str:
     raise KitError("未找到 ssh-keygen：请确认已安装 OpenSSH 客户端（macOS/Linux 自带；Windows 10/11 自带 OpenSSH 客户端）")
 
 
+_keys_lock = threading.Lock()
+_token_lock = threading.Lock()
+
+
 def ensure_keys() -> dict:
     """确保三套密钥存在（首次运行时用 ssh-keygen 生成 ed25519 密钥）。"""
+    with _keys_lock:
+        return _ensure_keys_unlocked()
+
+
+def _ensure_keys_unlocked() -> dict:
     paths = key_paths()
     specs = (("tesla", "tesla-usb-root-tesla"), ("rev", "tesla-usb-root-rev"), ("host_rev", "tesla-usb-root-host"))
     keygen = None
@@ -142,7 +151,7 @@ def ensure_keys() -> dict:
             keygen = _keygen_exe()
         # 只有公钥或只有私钥时先尝试修复
         if priv.exists() and not pub.exists():
-            proc = subprocess.run([keygen, "-y", "-f", str(priv)], capture_output=True, text=True, timeout=15)
+            proc = subprocess.run([keygen, "-y", "-f", str(priv)], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
             if proc.returncode == 0 and proc.stdout.strip():
                 pub.write_text(proc.stdout.strip() + "\n", encoding="utf-8")
                 try:
@@ -157,7 +166,7 @@ def ensure_keys() -> dict:
                 pass
         proc = subprocess.run(
             [keygen, "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", str(priv)],
-            capture_output=True, text=True, timeout=20,
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
         )
         if proc.returncode != 0 or not priv.exists() or not pub.exists():
             detail = (proc.stderr or proc.stdout or "").strip() or "ssh-keygen 返回非零"
@@ -474,22 +483,29 @@ def trigger_command(ips) -> str:
 
 def fixip_token() -> str:
     """fixip.sh 分发链接的随机 token（写入 runtime 目录，0600；不给未授权同网段主机）。"""
-    path = runtime_dir() / "fixip_token"
-    try:
-        value = path.read_text(encoding="utf-8").strip()
-    except OSError:
-        value = ""
-    if len(value) < 16:
-        value = secrets.token_urlsafe(16)
+    with _token_lock:
+        path = runtime_dir() / "fixip_token"
         try:
-            path.write_text(value + "\n", encoding="utf-8")
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
+            value = path.read_text(encoding="utf-8").strip()
         except OSError:
-            pass
-    return value
+            value = ""
+        if len(value) < 16:
+            value = secrets.token_urlsafe(16)
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            try:
+                tmp.write_text(value + "\n", encoding="utf-8")
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp, path)
+            except OSError:
+                try:
+                    if tmp.exists():
+                        tmp.unlink()
+                except OSError:
+                    pass
+        return value
 
 
 def _fixip_ips(selected_ip: str) -> list[str]:
@@ -522,15 +538,34 @@ def render_fixip(ips, mac: str = "") -> dict:
     if re.search(r"__[A-Z_]+__", text):
         raise KitError("fixip.sh 模板中仍有未替换的占位符")
     dst = runtime_dir() / "fixip.sh"
-    dst.write_text(text, encoding="utf-8")
+    tmp_dst = dst.with_name(f".fixip.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
-        os.chmod(dst, 0o755)
-    except OSError:
-        pass
+        tmp_dst.write_text(text, encoding="utf-8")
+        try:
+            os.chmod(tmp_dst, 0o755)
+        except OSError:
+            pass
+        os.replace(tmp_dst, dst)
+    finally:
+        if tmp_dst.exists():
+            try:
+                tmp_dst.unlink()
+            except OSError:
+                pass
     meta = {"ips": values, "mac": "" if safe_mac == "no-mac" else safe_mac,
             "http_port": http_port(), "rev_port": rev_port(),
             "created_at": datetime.now().isoformat(timespec="seconds")}
-    (runtime_dir() / "fixip_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    meta_dst = runtime_dir() / "fixip_meta.json"
+    tmp_meta = meta_dst.with_name(f".fixip_meta.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_meta, meta_dst)
+    finally:
+        if tmp_meta.exists():
+            try:
+                tmp_meta.unlink()
+            except OSError:
+                pass
     return {"path": str(dst), "size": len(text.encode("utf-8")), **meta}
 
 
@@ -711,6 +746,18 @@ def _pip_install_to_pydeps(packages: list[str], label: str, timeout: int, progre
                                 text=True, encoding="utf-8", errors="replace", env=env)
     except OSError as exc:
         return 1, lines, f"无法运行 pip：{exc}"
+    timed_out = threading.Event()
+
+    def _kill_pip():
+        timed_out.set()
+        try:
+            proc.kill()
+        except Exception:  # noqa: BLE001
+            pass
+
+    timer = threading.Timer(timeout, _kill_pip)
+    timer.daemon = True
+    timer.start()
     try:
         assert proc.stdout is not None
         for raw in proc.stdout:
@@ -722,12 +769,21 @@ def _pip_install_to_pydeps(packages: list[str], label: str, timeout: int, progre
                         progress(line)
                     except Exception:  # noqa: BLE001
                         pass
-        rc = proc.wait(timeout=timeout)
+        rc = proc.wait(timeout=10)
     except subprocess.TimeoutExpired:
+        timed_out.set()
         try:
             proc.kill()
         except Exception:  # noqa: BLE001
             pass
+        try:
+            proc.wait(timeout=5)
+        except Exception:  # noqa: BLE001
+            pass
+        return 1, lines, f"安装 {label} 超时（{timeout} 秒）"
+    finally:
+        timer.cancel()
+    if timed_out.is_set():
         return 1, lines, f"安装 {label} 超时（{timeout} 秒）"
     return rc, lines, ""
 
@@ -840,14 +896,21 @@ def rev_start() -> dict:
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"读取反向 SSH 公钥失败：{exc}"}
         ready = threading.Event()
+        cancelled = threading.Event()
         info: dict = {"loop": None, "server": None, "error": None, "stop": None}
 
         def runner():
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
+            active_conns: set = set()
             try:
                 class RevSSHServer(asyncssh.SSHServer):
+                    def __init__(self):
+                        self._conn = None
+
                     def connection_made(self, conn):
+                        self._conn = conn
+                        active_conns.add(conn)
                         try:
                             peer = conn.get_extra_info("peername")
                         except Exception:  # noqa: BLE001
@@ -855,6 +918,8 @@ def rev_start() -> dict:
                         _rev_log(f"connection made from {peer}")
 
                     def connection_lost(self, exc):
+                        if self._conn is not None:
+                            active_conns.discard(self._conn)
                         _rev_log(f"connection lost: {exc!r}")
 
                     def begin_auth(self, username):
@@ -880,17 +945,29 @@ def rev_start() -> dict:
                 async def main():
                     stop_event = asyncio.Event()
                     info["stop"] = stop_event
+                    info["loop"] = loop
                     server = await asyncssh.create_server(
                         RevSSHServer, "0.0.0.0", rev_port(),
                         server_host_keys=[str(keys["host_rev"])], reuse_address=True, encoding=None,
                     )
+                    if cancelled.is_set():
+                        server.close()
+                        try:
+                            await server.wait_closed()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return
                     info["server"] = server
-                    info["loop"] = loop
                     _rev_log(f"listening on 0.0.0.0:{rev_port()}")
                     ready.set()
                     try:
                         await stop_event.wait()
                     finally:
+                        for conn in list(active_conns):
+                            try:
+                                conn.close()
+                            except Exception:  # noqa: BLE001
+                                pass
                         server.close()
                         try:
                             await server.wait_closed()
@@ -914,6 +991,12 @@ def rev_start() -> dict:
         thread.start()
         ready.wait(7)
         if info["server"] is None:
+            cancelled.set()
+            if info["loop"] is not None and info["stop"] is not None:
+                try:
+                    info["loop"].call_soon_threadsafe(info["stop"].set)
+                except RuntimeError:
+                    pass
             err = info["error"] or "启动超时（端口可能被占用）"
             _rev.update(thread=None, loop=None, server=None, stop=None, error=err)
             _rev_log(f"start failed: {err}")
@@ -923,9 +1006,11 @@ def rev_start() -> dict:
 
 
 def rev_stop() -> dict:
-    thread = _rev.get("thread")
-    loop = _rev.get("loop")
-    stop_event = _rev.get("stop")
+    with _rev_lock:
+        thread = _rev.get("thread")
+        loop = _rev.get("loop")
+        stop_event = _rev.get("stop")
+        _rev.update(thread=None, loop=None, server=None, stop=None)
     if loop is not None and stop_event is not None:
         try:
             loop.call_soon_threadsafe(stop_event.set)
@@ -933,7 +1018,6 @@ def rev_stop() -> dict:
             pass
     if thread is not None and thread.is_alive() and thread is not threading.current_thread():
         thread.join(timeout=3.5)
-    _rev.update(thread=None, loop=None, server=None, stop=None)
     return {"ok": True}
 
 
@@ -974,13 +1058,14 @@ def rotate_rev_key() -> None:
     只在「重新制作 U 盘」（service_start(..., fresh_keys=True)）或手动调用时执行；
     普通的停止/只启动 SSH 通道不轮换，否则车机上已有的 revwatch 会认证失败。
     """
-    priv = key_paths()["rev"]
-    for path in (priv, Path(str(priv) + ".pub")):
-        try:
-            path.unlink()
-        except OSError:
-            pass
-    ensure_keys()
+    with _keys_lock:
+        priv = key_paths()["rev"]
+        for path in (priv, Path(str(priv) + ".pub")):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        _ensure_keys_unlocked()
 
 
 def service_stop() -> dict:

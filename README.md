@@ -1,4 +1,4 @@
-# Tesla Root Suite
+# Tesla Root Ultra
 
 把两条特斯拉车机研究路线合并成的一套本地工具：**U 盘 Root 写入 + Tailscale 入口 + 反向 SSH 通道 + 车机二进制补丁引擎**，macOS / Windows / Linux 通用，纯 Python 标准库 + 单文件 Web UI，零编译。
 

@@ -20,7 +20,7 @@ PKG_BASE="https://pkgs.tailscale.com/stable"
 MARK="# tailscale-kit"
 CANDIDATE_DIRS="/var/lib/tailscale-kit /var/opt/tailscale-kit /data/tailscale-kit /opt/tailscale-kit /home/tailscale-kit /var/tailscale-kit /root/.tailscale-kit"
 
-VERSION="$TS_VERSION_DEFAULT"
+VERSION="${TS_VERSION:-$TS_VERSION_DEFAULT}"
 AUTH_KEY="${TS_AUTHKEY:-}"
 HOST_NAME="${TS_HOSTNAME:-tesla-mcu}"
 MODE="${TS_MODE:-userspace}"
@@ -154,9 +154,13 @@ http_get() {
 	fi
 }
 
-# 读取目录所在的挂载文件系统类型（最长前缀匹配 /proc/mounts）
+# 读取目录所在的挂载文件系统类型（先解析符号链接/相对路径，再最长前缀匹配 /proc/mounts）
 fs_type_of() {
-	awk -v p="$1" '
+	_p="$1"
+	if [ -d "$_p" ]; then
+		_p=$(CDPATH= cd -P "$_p" 2>/dev/null && pwd) || _p="$1"
+	fi
+	awk -v p="$_p" '
 		{
 			mp = $2
 			if (mp == "/" || p == mp || index(p, mp "/") == 1) {
@@ -263,6 +267,7 @@ install_binaries() {
 			chmod 0755 "$INSTALL_DIR/bin/$_b.new" || die "chmod $_b 失败"
 			mv -f "$INSTALL_DIR/bin/$_b.new" "$INSTALL_DIR/bin/$_b" || die "安装 $_b 失败"
 		done
+		ensure_bin_exec
 		say "已从离线目录安装二进制：$FROM_DIR"
 		return 0
 	fi
@@ -308,6 +313,7 @@ install_binaries() {
 		mv -f "$INSTALL_DIR/bin/$_b.new" "$INSTALL_DIR/bin/$_b" || die "安装 $_b 失败"
 	done
 	rm -rf "$_xdir" "$_tgz" "$_sha" "$INSTALL_DIR/tmp/"*.new 2>/dev/null
+	ensure_bin_exec
 	say "二进制已安装到 $INSTALL_DIR/bin"
 }
 
@@ -336,9 +342,11 @@ write_runtime_scripts() {
 	cat > "$_bin/ts" <<'TSEOF'
 #!/bin/sh
 DIR=$(CDPATH= cd -P "$(dirname "$0")/.." && pwd)
-# 真车 /var、/home 是 noexec：重启后自 bind 挂载会消失，这里在执行前自检并重新挂成 exec
+# 真车 /var、/home 是 noexec：重启后自 bind 挂载会消失，这里在执行前自检并重新挂成 exec（不叠层）
 if ! "$DIR/bin/tailscale" version >/dev/null 2>&1; then
-	mount --bind "$DIR/bin" "$DIR/bin" 2>/dev/null || true
+	if ! awk -v t="$DIR/bin" '$2==t{found=1} END{exit !found}' /proc/mounts 2>/dev/null; then
+		mount --bind "$DIR/bin" "$DIR/bin" 2>/dev/null || true
+	fi
 	mount -o remount,bind,exec,nosuid,nodev "$DIR/bin" 2>/dev/null || true
 fi
 exec "$DIR/bin/tailscale" --socket="$DIR/run/tailscaled.sock" "$@"
@@ -355,9 +363,11 @@ PIDF="$DIR/run/tailscaled.pid"
 STATE="$DIR/state/tailscaled.state"
 LOG="$DIR/log/tailscaled.log"
 mkdir -p "$DIR/run" "$DIR/state" "$DIR/log" 2>/dev/null
-# 真车 /var、/home 是 noexec：开机自启时（重启后 bind 挂载已消失）先确保 bin 目录以 exec 重新挂上
+# 真车 /var、/home 是 noexec：开机自启时（重启后 bind 挂载已消失）先确保 bin 目录以 exec 重新挂上（不叠层）
 if ! "$DIR/bin/tailscale" version >/dev/null 2>&1; then
-	mount --bind "$DIR/bin" "$DIR/bin" 2>/dev/null || true
+	if ! awk -v t="$DIR/bin" '$2==t{found=1} END{exit !found}' /proc/mounts 2>/dev/null; then
+		mount --bind "$DIR/bin" "$DIR/bin" 2>/dev/null || true
+	fi
 	mount -o remount,bind,exec,nosuid,nodev "$DIR/bin" 2>/dev/null || true
 fi
 
@@ -480,7 +490,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=$START --foreground
+ExecStart=/bin/sh "$START" --foreground
 Restart=always
 RestartSec=5
 
@@ -500,7 +510,7 @@ if [ -z "$METHOD" ] && [ -f /etc/rc.local ]; then
 	if grep -q "$MARK" /etc/rc.local 2>/dev/null; then
 		METHOD="rc.local"
 	elif ( : >> /etc/rc.local ) 2>/dev/null; then
-		LINE="sh $START >/dev/null 2>&1 & $MARK"
+		LINE="sh \"$START\" >/dev/null 2>&1 & $MARK"
 		TMP="/etc/rc.local.tskit.$$"
 		if awk -v line="$LINE" '
 			BEGIN { done = 0 }
@@ -522,7 +532,7 @@ if [ -z "$METHOD" ] && command -v crontab >/dev/null 2>&1; then
 	if printf '%s\n' "$CUR" | grep -q "$MARK" 2>/dev/null; then
 		METHOD="cron @reboot"
 	else
-		LINE="@reboot sh $START >/dev/null 2>&1 & $MARK"
+		LINE="@reboot sh \"$START\" >/dev/null 2>&1 & $MARK"
 		if printf '%s\n%s\n' "$CUR" "$LINE" | crontab - 2>/dev/null; then
 			METHOD="cron @reboot"
 		fi
@@ -532,7 +542,7 @@ fi
 # 4) Alpine 风格 /etc/local.d
 if [ -z "$METHOD" ] && [ -d /etc/local.d ] && ( : > /etc/local.d/.tskit_write_test ) 2>/dev/null; then
 	rm -f /etc/local.d/.tskit_write_test 2>/dev/null
-	printf '#!/bin/sh\nsh %s >/dev/null 2>&1 &\n' "$START" > /etc/local.d/tailscale-kit.start 2>/dev/null \
+	printf '#!/bin/sh\nsh "%s" >/dev/null 2>&1 &\n' "$START" > /etc/local.d/tailscale-kit.start 2>/dev/null \
 		&& chmod 0755 /etc/local.d/tailscale-kit.start 2>/dev/null \
 		&& METHOD="openrc local.d"
 fi
@@ -557,17 +567,20 @@ TSEOF
 do_uninstall() {
 	find_existing_dir || die "没有找到已安装的 tailscale-kit（可用 TS_DIR=... 指定安装目录）"
 	say "正在卸载：$INSTALL_DIR"
-	sh "$INSTALL_DIR/bin/stop-tailscaled.sh" >/dev/null 2>&1 || true
 
-	# systemd
+	# 先停 systemd 服务（避免 Restart=always 在 stop-tailscaled.sh 之后立即拉起）
 	if [ -f /etc/systemd/system/tailscale-kit.service ]; then
-		command -v systemctl >/dev/null 2>&1 && systemctl disable tailscale-kit.service >/dev/null 2>&1
+		command -v systemctl >/dev/null 2>&1 && systemctl stop tailscale-kit.service >/dev/null 2>&1 || true
+		command -v systemctl >/dev/null 2>&1 && systemctl disable tailscale-kit.service >/dev/null 2>&1 || true
 		rm -f /etc/systemd/system/tailscale-kit.service 2>/dev/null
-		command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload >/dev/null 2>&1
+		command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload >/dev/null 2>&1 || true
 	fi
+	sh "$INSTALL_DIR/bin/stop-tailscaled.sh" >/dev/null 2>&1 || true
 	# rc.local
 	if [ -f /etc/rc.local ] && grep -q "$MARK" /etc/rc.local 2>/dev/null; then
-		if grep -v "$MARK" /etc/rc.local > "/etc/rc.local.tskit.$$" 2>/dev/null; then
+		_grc=0
+		grep -v "$MARK" /etc/rc.local > "/etc/rc.local.tskit.$$" 2>/dev/null || _grc=$?
+		if [ "$_grc" -le 1 ]; then
 			cat "/etc/rc.local.tskit.$$" > /etc/rc.local 2>/dev/null || true
 		fi
 		rm -f "/etc/rc.local.tskit.$$" 2>/dev/null
@@ -583,6 +596,13 @@ do_uninstall() {
 	fi
 	# local.d
 	rm -f /etc/local.d/tailscale-kit.start 2>/dev/null
+
+	# 卸载 bin 的自 bind 挂载，避免 rm -rf 报 EBUSY
+	if [ -r /proc/mounts ]; then
+		while awk -v t="$INSTALL_DIR/bin" '$2==t{found=1} END{exit !found}' /proc/mounts 2>/dev/null; do
+			umount "$INSTALL_DIR/bin" 2>/dev/null || umount -l "$INSTALL_DIR/bin" 2>/dev/null || break
+		done
+	fi
 
 	rm -rf "$INSTALL_DIR" 2>/dev/null || die "删除 $INSTALL_DIR 失败"
 	say "已卸载 tailscale-kit。别忘了在 Tailscale 管理后台删除这台设备（如果仍然存在）。"
@@ -645,7 +665,7 @@ else
 			printf '%s\n' "$_OUT" | tail -n 5 >&2
 			die "tailscale up 失败（常见原因：auth key 无效/已过期/已被使用、车机无法访问 controlplane.tailscale.com、ACL 限制）"
 		fi
-		_STATE=$("$TS" status --json 2>/dev/null | grep -m1 '"BackendState"' | sed 's/.*: *"\(.*\)".*/\1/')
+		_STATE=$("$TS" status --json 2>/dev/null | grep '"BackendState"' | head -n 1 | sed 's/.*: *"\(.*\)".*/\1/')
 		say "已加入 tailnet（BackendState=${_STATE:-unknown}）"
 	else
 		say "未提供 --auth-key：执行交互式登录（25 秒内复制下面的登录链接到浏览器打开）…"
